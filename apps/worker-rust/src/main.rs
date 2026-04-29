@@ -1,13 +1,21 @@
 use anyhow::{Context, Result};
-use axum::{routing::get, Json, Router};
+use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use std::{env, net::SocketAddr, time::Duration};
+use std::{env, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
+
+/// Status-event messages emitted by the worker. Mirrored to api-go's
+/// const block (apps/api-go/cmd/api/main.go) — the "queued" message
+/// here describes a *retry* requeue and is intentionally distinct from
+/// api-go's `msgGenerationQueued` ("Generation queued for processing"),
+/// which describes the initial enqueue.
+const MSG_RUNNING_STARTED: &str = "Worker started provider execution";
+const MSG_PROVIDER_OUTPUT: &str = "Mock provider produced output";
 
 #[derive(Clone)]
 struct AppState {
@@ -44,14 +52,7 @@ struct GenerationState {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    load_first_available_env_files(&[
-        ".env",
-        "../../.env",
-        "../../../.env",
-        ".env.example",
-        "../../.env.example",
-        "../../../.env.example",
-    ]);
+    load_first_available_env_files(&[".env", "../../.env", "../../../.env"]);
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -124,7 +125,7 @@ async fn main() -> Result<()> {
         "worker-rust started"
     );
 
-    let health_task = tokio::spawn(run_health_server(state.worker_port));
+    let health_task = tokio::spawn(run_health_server(Arc::new(state.clone())));
     let worker_task = tokio::spawn(run_worker_loop(state.clone()));
 
     tokio::select! {
@@ -152,8 +153,11 @@ async fn run_worker_loop(state: AppState) -> Result<()> {
     }
 }
 
-async fn run_health_server(port: u16) -> Result<()> {
-    let app = Router::new().route("/health", get(worker_health));
+async fn run_health_server(state: Arc<AppState>) -> Result<()> {
+    let port = state.worker_port;
+    let app = Router::new()
+        .route("/health", get(worker_health))
+        .with_state(state);
     let addr: SocketAddr = format!("0.0.0.0:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(addr = %addr, "worker health server listening");
@@ -161,8 +165,50 @@ async fn run_health_server(port: u16) -> Result<()> {
     Ok(())
 }
 
-async fn worker_health() -> Json<serde_json::Value> {
-    Json(json!({ "status": "ok" }))
+async fn worker_health(
+    State(state): State<Arc<AppState>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let db_check = check_db(&state.db).await;
+    let redis_check = check_redis(&state.redis).await;
+    let healthy = db_check == "ok" && redis_check == "ok";
+    let status = if healthy { "ok" } else { "degraded" };
+    let code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(json!({
+            "status": status,
+            "checks": { "db": db_check, "redis": redis_check },
+        })),
+    )
+}
+
+/// Run SELECT 1 against the pool with a 1-second timeout.
+async fn check_db(db: &PgPool) -> String {
+    match tokio::time::timeout(Duration::from_secs(1), sqlx::query("SELECT 1").execute(db)).await {
+        Ok(Ok(_)) => "ok".to_string(),
+        Ok(Err(e)) => format!("error: {e}"),
+        Err(_) => "timeout".to_string(),
+    }
+}
+
+/// PING redis with a 1-second timeout. Uses a fresh multiplexed connection
+/// so a stuck connection in the main pool doesn't poison the health check.
+async fn check_redis(client: &redis::Client) -> String {
+    let fut = async {
+        let mut conn = client.get_multiplexed_async_connection().await?;
+        redis::cmd("PING")
+            .query_async::<_, String>(&mut conn)
+            .await
+    };
+    match tokio::time::timeout(Duration::from_secs(1), fut).await {
+        Ok(Ok(_)) => "ok".to_string(),
+        Ok(Err(e)) => format!("error: {e}"),
+        Err(_) => "timeout".to_string(),
+    }
 }
 
 fn load_first_available_env_files(paths: &[&str]) {
@@ -254,7 +300,12 @@ async fn process_next_job(state: &AppState) -> Result<()> {
     }
 
     if generation.status == "queued" {
-        mark_generation_running(state, generation_id).await?;
+        let claimed = mark_generation_running(state, generation_id).await?;
+        if !claimed {
+            // Another worker grabbed this job between our fetch_generation and
+            // the UPDATE; nothing more to do for this iteration.
+            return Ok(());
+        }
     }
 
     let provider = derive_provider(&payload.selected_model).to_string();
@@ -309,33 +360,47 @@ async fn fetch_generation(state: &AppState, generation_id: Uuid) -> Result<Optio
     }))
 }
 
-async fn mark_generation_running(state: &AppState, generation_id: Uuid) -> Result<()> {
+/// Returns true when the UPDATE actually flipped queued -> running
+/// (i.e., this worker won the race). When false, another worker has
+/// already claimed the job and the caller should bail out of further
+/// processing for this iteration.
+async fn mark_generation_running(state: &AppState, generation_id: Uuid) -> Result<bool> {
     let mut tx = state.db.begin().await?;
 
-    sqlx::query(
+    let result = sqlx::query(
         r#"
         UPDATE generations
         SET status = 'running', error_message = NULL
-        WHERE id = $1
+        WHERE id = $1 AND status = 'queued'
         "#,
     )
     .bind(generation_id)
     .execute(&mut *tx)
     .await?;
 
+    if result.rows_affected() == 0 {
+        tx.rollback().await?;
+        warn!(
+            generation_id = %generation_id,
+            "skipped queued -> running transition (another worker won the race or status changed)"
+        );
+        return Ok(false);
+    }
+
     sqlx::query(
         r#"
         INSERT INTO generation_status_events (generation_id, status, message)
-        VALUES ($1, 'running', 'Worker started provider execution')
+        VALUES ($1, 'running', $2)
         "#,
     )
     .bind(generation_id)
+    .bind(MSG_RUNNING_STARTED)
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
     info!(generation_id = %generation_id, "generation moved to running");
-    Ok(())
+    Ok(true)
 }
 
 async fn mark_generation_succeeded(
@@ -347,7 +412,7 @@ async fn mark_generation_succeeded(
     let output_url = format!("{}/{}.mp4", state.mock_output_base_url, generation_id);
     let mut tx = state.db.begin().await?;
 
-    sqlx::query(
+    let result = sqlx::query(
         r#"
         UPDATE generations
         SET status = 'succeeded',
@@ -356,7 +421,7 @@ async fn mark_generation_succeeded(
             latency_ms = $4,
             completed_at = now(),
             error_message = NULL
-        WHERE id = $1
+        WHERE id = $1 AND status = 'running'
         "#,
     )
     .bind(generation_id)
@@ -366,13 +431,23 @@ async fn mark_generation_succeeded(
     .execute(&mut *tx)
     .await?;
 
+    if result.rows_affected() == 0 {
+        tx.rollback().await?;
+        warn!(
+            generation_id = %generation_id,
+            "skipped running -> succeeded transition (status changed concurrently)"
+        );
+        return Ok(());
+    }
+
     sqlx::query(
         r#"
         INSERT INTO generation_status_events (generation_id, status, message)
-        VALUES ($1, 'succeeded', 'Mock provider produced output')
+        VALUES ($1, 'succeeded', $2)
         "#,
     )
     .bind(generation_id)
+    .bind(MSG_PROVIDER_OUTPUT)
     .execute(&mut *tx)
     .await?;
 
@@ -394,14 +469,14 @@ async fn handle_generation_failure(
     };
 
     let mut tx = state.db.begin().await?;
-    if should_retry {
-        sqlx::query(
+    let applied = if should_retry {
+        let result = sqlx::query(
             r#"
             UPDATE generations
             SET status = 'queued',
                 retry_count = $2,
                 error_message = $3
-            WHERE id = $1
+            WHERE id = $1 AND status = 'running'
             "#,
         )
         .bind(generation_id)
@@ -410,25 +485,30 @@ async fn handle_generation_failure(
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(
-            r#"
-            INSERT INTO generation_status_events (generation_id, status, message)
-            VALUES ($1, 'queued', $2)
-            "#,
-        )
-        .bind(generation_id)
-        .bind(format!("Retry {} queued after failure: {}", next_retry, reason))
-        .execute(&mut *tx)
-        .await?;
+        if result.rows_affected() == 0 {
+            false
+        } else {
+            sqlx::query(
+                r#"
+                INSERT INTO generation_status_events (generation_id, status, message)
+                VALUES ($1, 'queued', $2)
+                "#,
+            )
+            .bind(generation_id)
+            .bind(format!("Retry {} queued after failure: {}", next_retry, reason))
+            .execute(&mut *tx)
+            .await?;
+            true
+        }
     } else {
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE generations
             SET status = 'failed',
                 retry_count = $2,
                 error_message = $3,
                 completed_at = now()
-            WHERE id = $1
+            WHERE id = $1 AND status IN ('queued', 'running')
             "#,
         )
         .bind(generation_id)
@@ -437,16 +517,34 @@ async fn handle_generation_failure(
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(
-            r#"
-            INSERT INTO generation_status_events (generation_id, status, message)
-            VALUES ($1, 'failed', $2)
-            "#,
-        )
-        .bind(generation_id)
-        .bind(format!("Retries exhausted after {} attempts: {}", next_retry, reason))
-        .execute(&mut *tx)
-        .await?;
+        if result.rows_affected() == 0 {
+            false
+        } else {
+            sqlx::query(
+                r#"
+                INSERT INTO generation_status_events (generation_id, status, message)
+                VALUES ($1, 'failed', $2)
+                "#,
+            )
+            .bind(generation_id)
+            .bind(format!(
+                "Retries exhausted after {} attempts: {}",
+                next_retry, reason
+            ))
+            .execute(&mut *tx)
+            .await?;
+            true
+        }
+    };
+
+    if !applied {
+        tx.rollback().await?;
+        warn!(
+            generation_id = %generation_id,
+            should_retry,
+            "skipped failure transition (status changed concurrently)"
+        );
+        return Ok(());
     }
 
     tx.commit().await?;

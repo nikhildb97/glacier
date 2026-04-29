@@ -31,6 +31,19 @@ const (
 	defaultRouterTimout = 5 * time.Second
 )
 
+const (
+	maxPromptLength         = 8000
+	maxIdempotencyKeyLength = 128
+	maxTextFeedbackLength   = 4000
+)
+
+// Status-event messages that api-go writes directly. Worker-emitted messages
+// (running / succeeded / retry / failed) live in apps/worker-rust/src/main.rs;
+// keep these two sets distinct — they describe different transitions.
+const (
+	msgGenerationQueued = "Generation queued for processing"
+)
+
 type config struct {
 	apiPort       string
 	databaseURL   string
@@ -43,11 +56,12 @@ type config struct {
 }
 
 type appState struct {
-	cfg        config
-	db         *pgxpool.Pool
-	redis      *redis.Client
-	httpClient *http.Client
-	logger     *slog.Logger
+	cfg           config
+	db            *pgxpool.Pool
+	redis         *redis.Client
+	httpClient    *http.Client
+	routerBreaker *routerBreaker
+	logger        *slog.Logger
 }
 
 type createGenerationRequest struct {
@@ -187,9 +201,6 @@ func main() {
 		".env",
 		"../../.env",
 		"../../../.env",
-		".env.example",
-		"../../.env.example",
-		"../../../.env.example",
 	)
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -235,7 +246,8 @@ func main() {
 		httpClient: &http.Client{
 			Timeout: cfg.routerTimeout,
 		},
-		logger: logger,
+		routerBreaker: newRouterBreaker(routerBreakerSettings{}),
+		logger:        logger,
 	}
 
 	r := chi.NewRouter()
@@ -291,8 +303,51 @@ func loadConfig() (config, error) {
 	return cfg, nil
 }
 
-func (s *appState) health(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+func (s *appState) health(w http.ResponseWriter, r *http.Request) {
+	dbStatus := s.checkDB(r.Context())
+	redisStatus := s.checkRedis(r.Context())
+
+	healthy := dbStatus == "ok" && redisStatus == "ok"
+	overall := "ok"
+	code := http.StatusOK
+	if !healthy {
+		overall = "degraded"
+		code = http.StatusServiceUnavailable
+	}
+	writeJSON(w, code, map[string]any{
+		"status": overall,
+		"checks": map[string]string{
+			"db":    dbStatus,
+			"redis": redisStatus,
+		},
+	})
+}
+
+// checkDB runs SELECT 1 against the pgx pool with a 1s deadline. Never blocks
+// the request on a stuck connection — a timeout is reported as "timeout".
+func (s *appState) checkDB(parent context.Context) string {
+	ctx, cancel := context.WithTimeout(parent, 1*time.Second)
+	defer cancel()
+	if err := s.db.Ping(ctx); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "timeout"
+		}
+		return "error: " + err.Error()
+	}
+	return "ok"
+}
+
+// checkRedis PINGs redis with a 1s deadline.
+func (s *appState) checkRedis(parent context.Context) string {
+	ctx, cancel := context.WithTimeout(parent, 1*time.Second)
+	defer cancel()
+	if err := s.redis.Ping(ctx).Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "timeout"
+		}
+		return "error: " + err.Error()
+	}
+	return "ok"
 }
 
 func (s *appState) createGeneration(w http.ResponseWriter, r *http.Request) {
@@ -429,11 +484,14 @@ func (s *appState) getGeneration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tie-break on id so events written within the same microsecond have a
+	// stable order across responses. Without this, two events sharing a
+	// created_at can shuffle between requests.
 	eventsQuery := `
 		SELECT status, created_at
 		FROM generation_status_events
 		WHERE generation_id = $1
-		ORDER BY created_at ASC
+		ORDER BY created_at ASC, id ASC
 	`
 	rows, err := s.db.Query(ctx, eventsQuery, parsedGenerationID)
 	if err != nil {
@@ -673,6 +731,14 @@ func (s *appState) submitFeedback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) (routerResponse, error) {
+	if s.routerBreaker != nil && !s.routerBreaker.allow() {
+		s.logger.Warn("router circuit breaker open; failing fast")
+		return routerResponse{}, &apiError{
+			StatusCode: http.StatusServiceUnavailable,
+			Message:    "router temporarily unavailable",
+		}
+	}
+
 	routeReq := routerRequest{
 		Prompt:           req.Prompt,
 		Intent:           req.Intent,
@@ -688,15 +754,62 @@ func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) 
 		return routerResponse{}, err
 	}
 
+	var lastErr error
+	for attempt := 0; attempt <= maxRouterRetries; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(routerRetryBackoff(attempt)):
+			case <-ctx.Done():
+				return routerResponse{}, ctx.Err()
+			}
+		}
+
+		resp, retryable, err := s.attemptRouterCall(ctx, body)
+		if err == nil {
+			if s.routerBreaker != nil {
+				s.routerBreaker.record(true)
+			}
+			return resp, nil
+		}
+		lastErr = err
+		if !retryable {
+			// 4xx and other caller-side errors. Don't feed the breaker
+			// and don't retry — propagate directly.
+			return routerResponse{}, err
+		}
+		if s.routerBreaker != nil {
+			s.routerBreaker.record(false)
+		}
+		s.logger.Warn("router call failed; will retry if attempts remain",
+			"attempt", attempt+1,
+			"error", err,
+		)
+	}
+
+	if ae, ok := lastErr.(*apiError); ok {
+		return routerResponse{}, ae
+	}
+	return routerResponse{}, &apiError{
+		StatusCode: http.StatusBadGateway,
+		Message:    "router request failed after retries",
+	}
+}
+
+// attemptRouterCall performs a single HTTP attempt against the router.
+// Returns retryable=true for transport errors and 5xx; retryable=false
+// for 4xx and post-success decoding errors. Callers should consult the
+// circuit breaker BEFORE calling this and feed retryable failures back
+// into the breaker.
+func (s *appState) attemptRouterCall(ctx context.Context, body []byte) (routerResponse, bool, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(s.cfg.routerURL, "/")+"/route", bytes.NewReader(body))
 	if err != nil {
-		return routerResponse{}, err
+		return routerResponse{}, false, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	resp, err := s.httpClient.Do(httpReq)
 	if err != nil {
-		return routerResponse{}, err
+		return routerResponse{}, true, err
 	}
 	defer resp.Body.Close()
 
@@ -708,27 +821,28 @@ func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) 
 				msg = raw
 			}
 		}
+		retryable := resp.StatusCode >= 500
 		status := http.StatusBadGateway
 		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
 			status = resp.StatusCode
 		}
-		return routerResponse{}, &apiError{StatusCode: status, Message: msg}
+		return routerResponse{}, retryable, &apiError{StatusCode: status, Message: msg}
 	}
 
 	var routeResp routerResponse
 	if err := json.NewDecoder(resp.Body).Decode(&routeResp); err != nil {
-		return routerResponse{}, err
+		return routerResponse{}, false, err
 	}
 
 	if _, err := uuid.Parse(routeResp.SelectedModelID); err != nil {
-		return routerResponse{}, &apiError{StatusCode: http.StatusBadGateway, Message: "router returned invalid selected_model_id"}
+		return routerResponse{}, false, &apiError{StatusCode: http.StatusBadGateway, Message: "router returned invalid selected_model_id"}
 	}
 	if routeResp.FallbackModelID != nil {
 		if _, err := uuid.Parse(*routeResp.FallbackModelID); err != nil {
-			return routerResponse{}, &apiError{StatusCode: http.StatusBadGateway, Message: "router returned invalid fallback_model_id"}
+			return routerResponse{}, false, &apiError{StatusCode: http.StatusBadGateway, Message: "router returned invalid fallback_model_id"}
 		}
 	}
-	return routeResp, nil
+	return routeResp, false, nil
 }
 
 func (s *appState) insertGeneration(
@@ -802,8 +916,9 @@ func (s *appState) insertGeneration(
 
 	_, err = tx.Exec(
 		ctx,
-		`INSERT INTO generation_status_events (generation_id, status, message) VALUES ($1, 'queued', 'Generation queued for processing')`,
+		`INSERT INTO generation_status_events (generation_id, status, message) VALUES ($1, 'queued', $2)`,
 		generationID,
+		msgGenerationQueued,
 	)
 	if err != nil {
 		return "", err
@@ -993,6 +1108,9 @@ func validateCreateGenerationRequest(req *createGenerationRequest) error {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return errors.New("prompt is required")
 	}
+	if len(req.Prompt) > maxPromptLength {
+		return fmt.Errorf("prompt exceeds max length (%d characters)", maxPromptLength)
+	}
 	if strings.TrimSpace(req.Intent) == "" {
 		return errors.New("intent is required")
 	}
@@ -1011,8 +1129,13 @@ func validateCreateGenerationRequest(req *createGenerationRequest) error {
 	if req.BudgetLimitCents != nil && *req.BudgetLimitCents < 0 {
 		return errors.New("budget_limit_cents must be non-negative")
 	}
-	if req.IdempotencyKey != "" && len(req.IdempotencyKey) > 128 {
-		return errors.New("idempotency_key must be at most 128 characters")
+	if req.IdempotencyKey != "" {
+		if strings.TrimSpace(req.IdempotencyKey) == "" {
+			return errors.New("idempotency_key must not be whitespace-only")
+		}
+		if len(req.IdempotencyKey) > maxIdempotencyKeyLength {
+			return fmt.Errorf("idempotency_key must be at most %d characters", maxIdempotencyKeyLength)
+		}
 	}
 	return nil
 }
@@ -1029,6 +1152,9 @@ func validateFeedbackRequest(req *feedbackRequest) error {
 	}
 	if !inRange(req.UsefulnessScore, 1, 5) {
 		return errors.New("usefulness_score must be between 1 and 5")
+	}
+	if len(req.TextFeedback) > maxTextFeedbackLength {
+		return fmt.Errorf("text_feedback exceeds max length (%d characters)", maxTextFeedbackLength)
 	}
 	return nil
 }

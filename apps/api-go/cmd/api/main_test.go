@@ -52,11 +52,22 @@ func TestValidateCreateGenerationRequest(t *testing.T) {
 		{"long idempotency key", func(r *createGenerationRequest) {
 			r.IdempotencyKey = strings.Repeat("x", 129)
 		}, true},
-		// Pin: empty idempotency_key currently passes validation. step 6 of
-		// docs/analyses/refactor-plan.md will tighten this; this test
-		// captures current behavior so the change is deliberate.
-		{"empty idempotency key currently passes", func(r *createGenerationRequest) {
+		// Step 6: tightened validation now rejects whitespace-only idempotency keys.
+		// We can't distinguish "field absent" from "field present, empty" in Go
+		// (both decode to the zero value ""), so empty-string remains accepted
+		// as a "no idempotency requested" signal — but obvious mistakes like
+		// sending "   " are now caught.
+		{"empty idempotency key still accepted (cannot distinguish from absent)", func(r *createGenerationRequest) {
 			r.IdempotencyKey = ""
+		}, false},
+		{"whitespace-only idempotency key rejected", func(r *createGenerationRequest) {
+			r.IdempotencyKey = "   \t"
+		}, true},
+		{"long prompt rejected", func(r *createGenerationRequest) {
+			r.Prompt = strings.Repeat("a", 8001)
+		}, true},
+		{"prompt at max length accepted", func(r *createGenerationRequest) {
+			r.Prompt = strings.Repeat("a", 8000)
 		}, false},
 	}
 	for _, c := range cases {
@@ -99,6 +110,12 @@ func TestValidateFeedbackRequest(t *testing.T) {
 		{"prompt_following 0", func(r *feedbackRequest) { r.PromptFollowingScore = 0 }, true},
 		{"motion 6", func(r *feedbackRequest) { r.MotionScore = 6 }, true},
 		{"usefulness 0", func(r *feedbackRequest) { r.UsefulnessScore = 0 }, true},
+		{"long text_feedback rejected", func(r *feedbackRequest) {
+			r.TextFeedback = strings.Repeat("a", 4001)
+		}, true},
+		{"text_feedback at max length accepted", func(r *feedbackRequest) {
+			r.TextFeedback = strings.Repeat("a", 4000)
+		}, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
