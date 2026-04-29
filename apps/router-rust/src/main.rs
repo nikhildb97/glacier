@@ -141,7 +141,6 @@ impl IntoResponse for AppError {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
-    let _ = dotenvy::from_filename(".env.example");
 
     tracing_subscriber::fmt()
         .with_env_filter(

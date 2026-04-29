@@ -44,14 +44,7 @@ struct GenerationState {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    load_first_available_env_files(&[
-        ".env",
-        "../../.env",
-        "../../../.env",
-        ".env.example",
-        "../../.env.example",
-        "../../../.env.example",
-    ]);
+    load_first_available_env_files(&[".env", "../../.env", "../../../.env"]);
 
     tracing_subscriber::fmt()
         .with_env_filter(

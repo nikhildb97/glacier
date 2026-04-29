@@ -187,9 +187,6 @@ func main() {
 		".env",
 		"../../.env",
 		"../../../.env",
-		".env.example",
-		"../../.env.example",
-		"../../../.env.example",
 	)
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
