@@ -22,6 +22,12 @@ The analyses move from broad system understanding to surgical implementation gui
 | 14 | [Integration Map](./14-integration-map.md) | Runtime dependencies between services and shared infra |
 | 15 | [Reviewer Simulation](./15-reviewer-simulation.md) | Strict review of the proposed diff plan |
 
+Forward-looking companion (synthesizes all 15 analyses into actionable work):
+
+| Doc | Purpose |
+|---|---|
+| [Refactor Plan (20 steps)](./refactor-plan.md) | Sequenced PR-by-PR plan to address every issue surfaced in 01–15 |
+
 ## How to use these documents
 
 - **Onboarding** a new contributor: read 01 → 05 → 06 → 14.
