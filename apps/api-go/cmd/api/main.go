@@ -56,11 +56,12 @@ type config struct {
 }
 
 type appState struct {
-	cfg        config
-	db         *pgxpool.Pool
-	redis      *redis.Client
-	httpClient *http.Client
-	logger     *slog.Logger
+	cfg           config
+	db            *pgxpool.Pool
+	redis         *redis.Client
+	httpClient    *http.Client
+	routerBreaker *routerBreaker
+	logger        *slog.Logger
 }
 
 type createGenerationRequest struct {
@@ -245,7 +246,8 @@ func main() {
 		httpClient: &http.Client{
 			Timeout: cfg.routerTimeout,
 		},
-		logger: logger,
+		routerBreaker: newRouterBreaker(routerBreakerSettings{}),
+		logger:        logger,
 	}
 
 	r := chi.NewRouter()
@@ -686,6 +688,14 @@ func (s *appState) submitFeedback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) (routerResponse, error) {
+	if s.routerBreaker != nil && !s.routerBreaker.allow() {
+		s.logger.Warn("router circuit breaker open; failing fast")
+		return routerResponse{}, &apiError{
+			StatusCode: http.StatusServiceUnavailable,
+			Message:    "router temporarily unavailable",
+		}
+	}
+
 	routeReq := routerRequest{
 		Prompt:           req.Prompt,
 		Intent:           req.Intent,
@@ -701,15 +711,62 @@ func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) 
 		return routerResponse{}, err
 	}
 
+	var lastErr error
+	for attempt := 0; attempt <= maxRouterRetries; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(routerRetryBackoff(attempt)):
+			case <-ctx.Done():
+				return routerResponse{}, ctx.Err()
+			}
+		}
+
+		resp, retryable, err := s.attemptRouterCall(ctx, body)
+		if err == nil {
+			if s.routerBreaker != nil {
+				s.routerBreaker.record(true)
+			}
+			return resp, nil
+		}
+		lastErr = err
+		if !retryable {
+			// 4xx and other caller-side errors. Don't feed the breaker
+			// and don't retry — propagate directly.
+			return routerResponse{}, err
+		}
+		if s.routerBreaker != nil {
+			s.routerBreaker.record(false)
+		}
+		s.logger.Warn("router call failed; will retry if attempts remain",
+			"attempt", attempt+1,
+			"error", err,
+		)
+	}
+
+	if ae, ok := lastErr.(*apiError); ok {
+		return routerResponse{}, ae
+	}
+	return routerResponse{}, &apiError{
+		StatusCode: http.StatusBadGateway,
+		Message:    "router request failed after retries",
+	}
+}
+
+// attemptRouterCall performs a single HTTP attempt against the router.
+// Returns retryable=true for transport errors and 5xx; retryable=false
+// for 4xx and post-success decoding errors. Callers should consult the
+// circuit breaker BEFORE calling this and feed retryable failures back
+// into the breaker.
+func (s *appState) attemptRouterCall(ctx context.Context, body []byte) (routerResponse, bool, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(s.cfg.routerURL, "/")+"/route", bytes.NewReader(body))
 	if err != nil {
-		return routerResponse{}, err
+		return routerResponse{}, false, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	resp, err := s.httpClient.Do(httpReq)
 	if err != nil {
-		return routerResponse{}, err
+		return routerResponse{}, true, err
 	}
 	defer resp.Body.Close()
 
@@ -721,27 +778,28 @@ func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) 
 				msg = raw
 			}
 		}
+		retryable := resp.StatusCode >= 500
 		status := http.StatusBadGateway
 		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
 			status = resp.StatusCode
 		}
-		return routerResponse{}, &apiError{StatusCode: status, Message: msg}
+		return routerResponse{}, retryable, &apiError{StatusCode: status, Message: msg}
 	}
 
 	var routeResp routerResponse
 	if err := json.NewDecoder(resp.Body).Decode(&routeResp); err != nil {
-		return routerResponse{}, err
+		return routerResponse{}, false, err
 	}
 
 	if _, err := uuid.Parse(routeResp.SelectedModelID); err != nil {
-		return routerResponse{}, &apiError{StatusCode: http.StatusBadGateway, Message: "router returned invalid selected_model_id"}
+		return routerResponse{}, false, &apiError{StatusCode: http.StatusBadGateway, Message: "router returned invalid selected_model_id"}
 	}
 	if routeResp.FallbackModelID != nil {
 		if _, err := uuid.Parse(*routeResp.FallbackModelID); err != nil {
-			return routerResponse{}, &apiError{StatusCode: http.StatusBadGateway, Message: "router returned invalid fallback_model_id"}
+			return routerResponse{}, false, &apiError{StatusCode: http.StatusBadGateway, Message: "router returned invalid fallback_model_id"}
 		}
 	}
-	return routeResp, nil
+	return routeResp, false, nil
 }
 
 func (s *appState) insertGeneration(
