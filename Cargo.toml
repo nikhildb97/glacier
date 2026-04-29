@@ -1,0 +1,6 @@
+[workspace]
+members = [
+  "apps/router-rust",
+  "apps/worker-rust"
+]
+resolver = "2"

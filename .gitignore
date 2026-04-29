@@ -1,0 +1,17 @@
+.env
+.DS_Store
+
+# Go
+apps/api-go/bin/
+apps/api-go/tmp/
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Node
+node_modules/
+.next/
+
+# Misc
+coverage/
