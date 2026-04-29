@@ -247,7 +247,12 @@ async fn process_next_job(state: &AppState) -> Result<()> {
     }
 
     if generation.status == "queued" {
-        mark_generation_running(state, generation_id).await?;
+        let claimed = mark_generation_running(state, generation_id).await?;
+        if !claimed {
+            // Another worker grabbed this job between our fetch_generation and
+            // the UPDATE; nothing more to do for this iteration.
+            return Ok(());
+        }
     }
 
     let provider = derive_provider(&payload.selected_model).to_string();
@@ -302,19 +307,32 @@ async fn fetch_generation(state: &AppState, generation_id: Uuid) -> Result<Optio
     }))
 }
 
-async fn mark_generation_running(state: &AppState, generation_id: Uuid) -> Result<()> {
+/// Returns true when the UPDATE actually flipped queued -> running
+/// (i.e., this worker won the race). When false, another worker has
+/// already claimed the job and the caller should bail out of further
+/// processing for this iteration.
+async fn mark_generation_running(state: &AppState, generation_id: Uuid) -> Result<bool> {
     let mut tx = state.db.begin().await?;
 
-    sqlx::query(
+    let result = sqlx::query(
         r#"
         UPDATE generations
         SET status = 'running', error_message = NULL
-        WHERE id = $1
+        WHERE id = $1 AND status = 'queued'
         "#,
     )
     .bind(generation_id)
     .execute(&mut *tx)
     .await?;
+
+    if result.rows_affected() == 0 {
+        tx.rollback().await?;
+        warn!(
+            generation_id = %generation_id,
+            "skipped queued -> running transition (another worker won the race or status changed)"
+        );
+        return Ok(false);
+    }
 
     sqlx::query(
         r#"
@@ -328,7 +346,7 @@ async fn mark_generation_running(state: &AppState, generation_id: Uuid) -> Resul
 
     tx.commit().await?;
     info!(generation_id = %generation_id, "generation moved to running");
-    Ok(())
+    Ok(true)
 }
 
 async fn mark_generation_succeeded(
@@ -340,7 +358,7 @@ async fn mark_generation_succeeded(
     let output_url = format!("{}/{}.mp4", state.mock_output_base_url, generation_id);
     let mut tx = state.db.begin().await?;
 
-    sqlx::query(
+    let result = sqlx::query(
         r#"
         UPDATE generations
         SET status = 'succeeded',
@@ -349,7 +367,7 @@ async fn mark_generation_succeeded(
             latency_ms = $4,
             completed_at = now(),
             error_message = NULL
-        WHERE id = $1
+        WHERE id = $1 AND status = 'running'
         "#,
     )
     .bind(generation_id)
@@ -358,6 +376,15 @@ async fn mark_generation_succeeded(
     .bind(latency_ms)
     .execute(&mut *tx)
     .await?;
+
+    if result.rows_affected() == 0 {
+        tx.rollback().await?;
+        warn!(
+            generation_id = %generation_id,
+            "skipped running -> succeeded transition (status changed concurrently)"
+        );
+        return Ok(());
+    }
 
     sqlx::query(
         r#"
@@ -387,14 +414,14 @@ async fn handle_generation_failure(
     };
 
     let mut tx = state.db.begin().await?;
-    if should_retry {
-        sqlx::query(
+    let applied = if should_retry {
+        let result = sqlx::query(
             r#"
             UPDATE generations
             SET status = 'queued',
                 retry_count = $2,
                 error_message = $3
-            WHERE id = $1
+            WHERE id = $1 AND status = 'running'
             "#,
         )
         .bind(generation_id)
@@ -403,25 +430,30 @@ async fn handle_generation_failure(
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(
-            r#"
-            INSERT INTO generation_status_events (generation_id, status, message)
-            VALUES ($1, 'queued', $2)
-            "#,
-        )
-        .bind(generation_id)
-        .bind(format!("Retry {} queued after failure: {}", next_retry, reason))
-        .execute(&mut *tx)
-        .await?;
+        if result.rows_affected() == 0 {
+            false
+        } else {
+            sqlx::query(
+                r#"
+                INSERT INTO generation_status_events (generation_id, status, message)
+                VALUES ($1, 'queued', $2)
+                "#,
+            )
+            .bind(generation_id)
+            .bind(format!("Retry {} queued after failure: {}", next_retry, reason))
+            .execute(&mut *tx)
+            .await?;
+            true
+        }
     } else {
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE generations
             SET status = 'failed',
                 retry_count = $2,
                 error_message = $3,
                 completed_at = now()
-            WHERE id = $1
+            WHERE id = $1 AND status IN ('queued', 'running')
             "#,
         )
         .bind(generation_id)
@@ -430,16 +462,34 @@ async fn handle_generation_failure(
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(
-            r#"
-            INSERT INTO generation_status_events (generation_id, status, message)
-            VALUES ($1, 'failed', $2)
-            "#,
-        )
-        .bind(generation_id)
-        .bind(format!("Retries exhausted after {} attempts: {}", next_retry, reason))
-        .execute(&mut *tx)
-        .await?;
+        if result.rows_affected() == 0 {
+            false
+        } else {
+            sqlx::query(
+                r#"
+                INSERT INTO generation_status_events (generation_id, status, message)
+                VALUES ($1, 'failed', $2)
+                "#,
+            )
+            .bind(generation_id)
+            .bind(format!(
+                "Retries exhausted after {} attempts: {}",
+                next_retry, reason
+            ))
+            .execute(&mut *tx)
+            .await?;
+            true
+        }
+    };
+
+    if !applied {
+        tx.rollback().await?;
+        warn!(
+            generation_id = %generation_id,
+            should_retry,
+            "skipped failure transition (status changed concurrently)"
+        );
+        return Ok(());
     }
 
     tx.commit().await?;
