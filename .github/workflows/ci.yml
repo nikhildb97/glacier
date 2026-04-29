@@ -23,9 +23,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Pinned commit (stable branch head) for reproducible CI; @stable is a moving ref.
       - name: Install Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo registry and target

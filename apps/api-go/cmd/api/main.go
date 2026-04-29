@@ -27,10 +27,10 @@ import (
 )
 
 const (
-	defaultDemoUserID   = "11111111-1111-1111-1111-111111111111"
-	defaultQueueName    = "generation_jobs"
-	defaultRouterURL    = "http://localhost:8081"
-	defaultRouterTimout = 5 * time.Second
+	defaultDemoUserID    = "11111111-1111-1111-1111-111111111111"
+	defaultQueueName     = "generation_jobs"
+	defaultRouterURL     = "http://localhost:8081"
+	defaultRouterTimeout = 5 * time.Second
 )
 
 const (
@@ -308,7 +308,7 @@ func loadConfig() (config, error) {
 	timeoutMS := getenv("ROUTER_TIMEOUT_MS", "5000")
 	v, err := strconv.Atoi(timeoutMS)
 	if err != nil || v <= 0 {
-		cfg.routerTimeout = defaultRouterTimout
+		cfg.routerTimeout = defaultRouterTimeout
 	} else {
 		cfg.routerTimeout = time.Duration(v) * time.Millisecond
 	}
@@ -791,7 +791,7 @@ func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) 
 			}
 		}
 
-		resp, retryable, err := s.attemptRouterCall(ctx, body)
+		resp, retryable, err := s.attemptRouterCall(ctx, body, req.Priority)
 		if err == nil {
 			if s.routerBreaker != nil {
 				s.routerBreaker.record(true)
@@ -827,7 +827,7 @@ func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) 
 // for 4xx and post-success decoding errors. Callers should consult the
 // circuit breaker BEFORE calling this and feed retryable failures back
 // into the breaker.
-func (s *appState) attemptRouterCall(ctx context.Context, body []byte) (routerResponse, bool, error) {
+func (s *appState) attemptRouterCall(ctx context.Context, body []byte, priorityFallback string) (routerResponse, bool, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(s.cfg.routerURL, "/")+"/route", bytes.NewReader(body))
 	if err != nil {
 		return routerResponse{}, false, err
@@ -870,7 +870,7 @@ func (s *appState) attemptRouterCall(ctx context.Context, body []byte) (routerRe
 		}
 	}
 	if strings.TrimSpace(routeResp.PolicyUsed) == "" {
-		routeResp.PolicyUsed = req.Priority
+		routeResp.PolicyUsed = priorityFallback
 	}
 	return routeResp, false, nil
 }
