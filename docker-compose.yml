@@ -28,5 +28,65 @@ services:
       timeout: 3s
       retries: 20
 
+  router-rust:
+    image: rust:1.78
+    working_dir: /workspace/apps/router-rust
+    environment:
+      DATABASE_URL: postgres://glacier:glacier@postgres:5432/glacier?sslmode=disable
+      ROUTER_PORT: "8081"
+      RELIABILITY_FLOOR: "0.75"
+      RUST_LOG: info
+    command: ["sh", "-lc", "cargo run --release"]
+    volumes:
+      - .:/workspace
+    ports:
+      - "8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api-go:
+    image: golang:1.22
+    working_dir: /workspace/apps/api-go
+    environment:
+      API_PORT: "8080"
+      DATABASE_URL: postgres://glacier:glacier@postgres:5432/glacier?sslmode=disable
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ""
+      ROUTER_URL: http://router-rust:8081
+      ROUTER_TIMEOUT_MS: "5000"
+      DEMO_USER_ID: 11111111-1111-1111-1111-111111111111
+      GENERATION_QUEUE_NAME: generation_jobs
+    command: ["sh", "-lc", "go run ./cmd/api"]
+    volumes:
+      - .:/workspace
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      router-rust:
+        condition: service_started
+
+  db-init:
+    image: postgres:16
+    profiles: ["tools"]
+    working_dir: /workspace
+    environment:
+      PGPASSWORD: glacier
+    command:
+      [
+        "sh",
+        "-lc",
+        "psql -h postgres -U glacier -d glacier -f db/migrations/001_init.sql && psql -h postgres -U glacier -d glacier -f db/seeds/001_seed.sql"
+      ]
+    volumes:
+      - .:/workspace
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   postgres_data:
