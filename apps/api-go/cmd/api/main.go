@@ -151,16 +151,16 @@ type routerRequest struct {
 }
 
 type routerResponse struct {
-	SelectedModelID          string         `json:"selected_model_id"`
-	SelectedModelSlug        string         `json:"selected_model_slug"`
-	FallbackModelID          *string        `json:"fallback_model_id"`
-	FallbackModelSlug        *string        `json:"fallback_model_slug"`
-	EstimatedCostCents       int            `json:"estimated_cost_cents"`
-	EstimatedLatencySeconds  int            `json:"estimated_latency_seconds"`
-	Reason                   string         `json:"reason"`
-	DecisionVersion          string         `json:"decision_version"`
-	Candidates               []any          `json:"candidates"`
-	Weights                  map[string]any `json:"weights"`
+	SelectedModelID         string         `json:"selected_model_id"`
+	SelectedModelSlug       string         `json:"selected_model_slug"`
+	FallbackModelID         *string        `json:"fallback_model_id"`
+	FallbackModelSlug       *string        `json:"fallback_model_slug"`
+	EstimatedCostCents      int            `json:"estimated_cost_cents"`
+	EstimatedLatencySeconds int            `json:"estimated_latency_seconds"`
+	Reason                  string         `json:"reason"`
+	DecisionVersion         string         `json:"decision_version"`
+	Candidates              []any          `json:"candidates"`
+	Weights                 map[string]any `json:"weights"`
 }
 
 type generationSummary struct {
