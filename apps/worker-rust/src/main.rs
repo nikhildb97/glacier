@@ -244,7 +244,14 @@ async fn process_next_job(state: &AppState) -> Result<()> {
         }
         Err(err) => {
             warn!(generation_id = %generation_id, error = %err, "provider execution failed");
-            handle_generation_failure(state, generation_id, &payload, &generation, &err.to_string()).await?;
+            handle_generation_failure(
+                state,
+                generation_id,
+                &payload,
+                &generation,
+                &err.to_string(),
+            )
+            .await?;
         }
     }
 
