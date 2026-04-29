@@ -28,6 +28,42 @@ Response:
 }
 ```
 
+## GET /v1/generations?status=running&limit=20
+Response:
+```json
+{
+  "items": [
+    {
+      "generation_id": "uuid",
+      "status": "running",
+      "selected_model": "fal_kling_video",
+      "fallback_model": "replicate_veo_lite",
+      "estimated_cost_cents": 72,
+      "actual_cost_cents": null,
+      "estimated_latency_seconds": 90,
+      "latency_ms": null,
+      "output_url": null,
+      "retry_count": 0,
+      "created_at": "2026-04-28T22:00:00Z",
+      "completed_at": null
+    }
+  ]
+}
+```
+
+## GET /v1/generations/status
+Response:
+```json
+{
+  "items": [
+    { "status": "failed", "count": 1 },
+    { "status": "queued", "count": 2 },
+    { "status": "running", "count": 1 },
+    { "status": "succeeded", "count": 4 }
+  ]
+}
+```
+
 ## GET /v1/generations/{id}
 ```json
 {

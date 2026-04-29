@@ -5,6 +5,7 @@ Queue worker for Glacier generation execution (Phase 1 mock provider).
 ## Behavior
 
 - Reads jobs from Redis list `GENERATION_QUEUE_NAME`.
+- Exposes `GET /health` on `WORKER_PORT`.
 - Transitions generation status `queued -> running`.
 - Records provider execution rows in `provider_requests`.
 - On success:
@@ -23,6 +24,7 @@ Queue worker for Glacier generation execution (Phase 1 mock provider).
 - `GENERATION_QUEUE_NAME` (default `generation_jobs`)
 - `WORKER_POLL_INTERVAL_MS` (default `500`)
 - `WORKER_MAX_RETRIES` (default `2`)
+- `WORKER_PORT` (default `8082`)
 - `MOCK_OUTPUT_BASE_URL` (default `https://example.com/mock`)
 
 ## Mock failure trigger

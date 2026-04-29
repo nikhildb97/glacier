@@ -6,6 +6,8 @@ Generation API service for Glacier Phase 1.
 
 - `GET /health`
 - `POST /v1/generations`
+- `GET /v1/generations`
+- `GET /v1/generations/status`
 - `GET /v1/generations/{id}`
 - `POST /v1/generations/{id}/feedback`
 
@@ -15,6 +17,8 @@ Generation API service for Glacier Phase 1.
 - Persists generation + routing decision in Postgres.
 - Emits status events (`queued`, and `failed` on enqueue errors).
 - Enqueues jobs into Redis list `GENERATION_QUEUE_NAME`.
+- Lists requests with optional status filtering.
+- Returns grouped request counts by status.
 
 ## Required env vars
 

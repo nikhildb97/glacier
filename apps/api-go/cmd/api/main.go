@@ -89,6 +89,34 @@ type generationEvent struct {
 	At     string `json:"at"`
 }
 
+type generationListItem struct {
+	GenerationID            string  `json:"generation_id"`
+	Status                  string  `json:"status"`
+	SelectedModel           *string `json:"selected_model"`
+	FallbackModel           *string `json:"fallback_model"`
+	EstimatedCostCents      *int    `json:"estimated_cost_cents"`
+	ActualCostCents         *int    `json:"actual_cost_cents"`
+	EstimatedLatencySeconds *int    `json:"estimated_latency_seconds"`
+	LatencyMS               *int    `json:"latency_ms"`
+	OutputURL               *string `json:"output_url"`
+	RetryCount              int     `json:"retry_count"`
+	CreatedAt               string  `json:"created_at"`
+	CompletedAt             *string `json:"completed_at"`
+}
+
+type listGenerationsResponse struct {
+	Items []generationListItem `json:"items"`
+}
+
+type generationStatusSummaryItem struct {
+	Status string `json:"status"`
+	Count  int    `json:"count"`
+}
+
+type generationStatusSummaryResponse struct {
+	Items []generationStatusSummaryItem `json:"items"`
+}
+
 type feedbackRequest struct {
 	VisualQualityScore   int    `json:"visual_quality_score"`
 	PromptFollowingScore int    `json:"prompt_following_score"`
@@ -219,6 +247,8 @@ func main() {
 	r.Get("/health", state.health)
 	r.Route("/v1", func(r chi.Router) {
 		r.Post("/generations", state.createGeneration)
+		r.Get("/generations", state.listGenerations)
+		r.Get("/generations/status", state.getGenerationStatusSummary)
 		r.Get("/generations/{id}", state.getGeneration)
 		r.Post("/generations/{id}/feedback", state.submitFeedback)
 	})
@@ -434,6 +464,141 @@ func (s *appState) getGeneration(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *appState) listGenerations(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	if statusFilter != "" && !isAllowedGenerationStatus(statusFilter) {
+		writeError(w, http.StatusBadRequest, "invalid status filter")
+		return
+	}
+
+	limit := 20
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 || parsed > 100 {
+			writeError(w, http.StatusBadRequest, "limit must be an integer between 1 and 100")
+			return
+		}
+		limit = parsed
+	}
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	baseQuery := `
+		SELECT
+			g.id::text,
+			g.status,
+			sm.model_slug,
+			fm.model_slug,
+			g.estimated_cost_cents,
+			g.actual_cost_cents,
+			g.estimated_latency_seconds,
+			g.latency_ms,
+			g.output_url,
+			g.retry_count,
+			g.created_at,
+			g.completed_at
+		FROM generations g
+		LEFT JOIN model_registry sm ON sm.id = g.selected_model_id
+		LEFT JOIN model_registry fm ON fm.id = g.fallback_model_id
+		WHERE g.user_id = $1
+	`
+	if statusFilter == "" {
+		rows, err = s.db.Query(ctx, baseQuery+` ORDER BY g.created_at DESC LIMIT $2`, s.cfg.demoUserID, limit)
+	} else {
+		rows, err = s.db.Query(ctx, baseQuery+` AND g.status = $2 ORDER BY g.created_at DESC LIMIT $3`, s.cfg.demoUserID, statusFilter, limit)
+	}
+	if err != nil {
+		s.logger.Error("list generations failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	defer rows.Close()
+
+	items := make([]generationListItem, 0, limit)
+	for rows.Next() {
+		var (
+			item        generationListItem
+			createdAt   time.Time
+			completedAt *time.Time
+		)
+		if err := rows.Scan(
+			&item.GenerationID,
+			&item.Status,
+			&item.SelectedModel,
+			&item.FallbackModel,
+			&item.EstimatedCostCents,
+			&item.ActualCostCents,
+			&item.EstimatedLatencySeconds,
+			&item.LatencyMS,
+			&item.OutputURL,
+			&item.RetryCount,
+			&createdAt,
+			&completedAt,
+		); err != nil {
+			s.logger.Error("scan generation list row failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		item.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+		if completedAt != nil {
+			v := completedAt.UTC().Format(time.RFC3339)
+			item.CompletedAt = &v
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		s.logger.Error("iterate generation list rows failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, listGenerationsResponse{Items: items})
+}
+
+func (s *appState) getGenerationStatusSummary(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	rows, err := s.db.Query(
+		ctx,
+		`
+		SELECT status, COUNT(*)
+		FROM generations
+		WHERE user_id = $1
+		GROUP BY status
+		ORDER BY status
+		`,
+		s.cfg.demoUserID,
+	)
+	if err != nil {
+		s.logger.Error("generation status summary failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	defer rows.Close()
+
+	items := make([]generationStatusSummaryItem, 0, 8)
+	for rows.Next() {
+		var item generationStatusSummaryItem
+		if err := rows.Scan(&item.Status, &item.Count); err != nil {
+			s.logger.Error("scan generation status summary row failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		s.logger.Error("iterate generation status summary rows failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, generationStatusSummaryResponse{Items: items})
 }
 
 func (s *appState) submitFeedback(w http.ResponseWriter, r *http.Request) {
@@ -933,5 +1098,14 @@ func getenv(key, fallback string) string {
 func loadFirstAvailableEnvFiles(paths ...string) {
 	for _, path := range paths {
 		_ = godotenv.Overload(path)
+	}
+}
+
+func isAllowedGenerationStatus(v string) bool {
+	switch v {
+	case "queued", "running", "succeeded", "failed":
+		return true
+	default:
+		return false
 	}
 }

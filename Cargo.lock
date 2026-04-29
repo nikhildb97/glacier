@@ -2538,6 +2538,7 @@ name = "worker-rust"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "dotenvy",
  "redis",
  "serde",

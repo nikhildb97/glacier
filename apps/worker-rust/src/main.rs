@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
+use axum::{routing::get, Json, Router};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use std::{env, time::Duration};
+use std::{env, net::SocketAddr, time::Duration};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -16,6 +17,7 @@ struct AppState {
     poll_interval: Duration,
     max_retries: i32,
     mock_output_base_url: String,
+    worker_port: u16,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -42,8 +44,14 @@ struct GenerationState {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = dotenvy::dotenv();
-    let _ = dotenvy::from_filename(".env.example");
+    load_first_available_env_files(&[
+        ".env",
+        "../../.env",
+        "../../../.env",
+        ".env.example",
+        "../../.env.example",
+        "../../../.env.example",
+    ]);
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -69,6 +77,10 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| "https://example.com/mock".to_string())
         .trim_end_matches('/')
         .to_string();
+    let worker_port = env::var("WORKER_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(8082);
 
     let db = PgPoolOptions::new()
         .max_connections(10)
@@ -102,14 +114,33 @@ async fn main() -> Result<()> {
         poll_interval: Duration::from_millis(poll_interval_ms),
         max_retries,
         mock_output_base_url,
+        worker_port,
     };
 
     info!(
         queue = %state.queue_name,
         max_retries = state.max_retries,
+        worker_port = state.worker_port,
         "worker-rust started"
     );
-    run_worker_loop(state).await
+
+    let health_task = tokio::spawn(run_health_server(state.worker_port));
+    let worker_task = tokio::spawn(run_worker_loop(state.clone()));
+
+    tokio::select! {
+        result = worker_task => {
+            match result {
+                Ok(inner) => inner,
+                Err(err) => Err(anyhow::anyhow!("worker task join error: {err}")),
+            }
+        }
+        result = health_task => {
+            match result {
+                Ok(inner) => inner,
+                Err(err) => Err(anyhow::anyhow!("health task join error: {err}")),
+            }
+        }
+    }
 }
 
 async fn run_worker_loop(state: AppState) -> Result<()> {
@@ -118,6 +149,25 @@ async fn run_worker_loop(state: AppState) -> Result<()> {
             error!(error = %err, "worker iteration failed");
             tokio::time::sleep(state.poll_interval).await;
         }
+    }
+}
+
+async fn run_health_server(port: u16) -> Result<()> {
+    let app = Router::new().route("/health", get(worker_health));
+    let addr: SocketAddr = format!("0.0.0.0:{port}").parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    info!(addr = %addr, "worker health server listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn worker_health() -> Json<serde_json::Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+fn load_first_available_env_files(paths: &[&str]) {
+    for path in paths {
+        let _ = dotenvy::from_filename(path);
     }
 }
 
