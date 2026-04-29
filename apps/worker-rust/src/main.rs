@@ -567,3 +567,85 @@ async fn run_mock_provider(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- derive_provider -----------------------------------------------------
+
+    #[test]
+    fn derive_provider_extracts_first_segment() {
+        assert_eq!(derive_provider("fal_kling_video"), "fal");
+        assert_eq!(derive_provider("runway_gen3"), "runway");
+    }
+
+    #[test]
+    fn derive_provider_returns_whole_slug_when_no_underscore() {
+        assert_eq!(derive_provider("kling-1.5"), "kling-1.5");
+    }
+
+    #[test]
+    fn derive_provider_returns_empty_for_empty_slug() {
+        // split('_').next() on "" returns Some("") — the unwrap_or("mock")
+        // fallback only fires on None. Pin this current behavior so a future
+        // refactor doesn't silently change it.
+        assert_eq!(derive_provider(""), "");
+    }
+
+    // ---- should_force_failure ------------------------------------------------
+
+    #[test]
+    fn should_force_failure_matches_lowercase_fail() {
+        assert!(should_force_failure("please fail this"));
+    }
+
+    #[test]
+    fn should_force_failure_is_case_insensitive() {
+        assert!(should_force_failure("FAIL"));
+        assert!(should_force_failure("Fail"));
+    }
+
+    #[test]
+    fn should_force_failure_substring_match_is_a_known_footgun() {
+        // Pinned: "failsafe" still triggers a forced failure because the
+        // implementation is a substring match. Documented in AGENTS.md.
+        assert!(should_force_failure("failsafe demonstration"));
+    }
+
+    #[test]
+    fn should_force_failure_false_when_no_substring() {
+        assert!(!should_force_failure("safe and stable"));
+        assert!(!should_force_failure(""));
+    }
+
+    // ---- compute_retry_decision ---------------------------------------------
+
+    #[test]
+    fn compute_retry_decision_under_budget_returns_retry() {
+        assert_eq!(
+            compute_retry_decision(0, 2),
+            RetryDecision::Retry { next: 1 }
+        );
+        assert_eq!(
+            compute_retry_decision(1, 2),
+            RetryDecision::Retry { next: 2 }
+        );
+    }
+
+    #[test]
+    fn compute_retry_decision_at_boundary_returns_terminal() {
+        assert_eq!(
+            compute_retry_decision(2, 2),
+            RetryDecision::Terminal { attempts: 3 }
+        );
+    }
+
+    #[test]
+    fn compute_retry_decision_with_zero_max_retries_is_immediately_terminal() {
+        assert_eq!(
+            compute_retry_decision(0, 0),
+            RetryDecision::Terminal { attempts: 1 }
+        );
+    }
+}
