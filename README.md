@@ -24,6 +24,40 @@ Current implementation includes:
 - `succeeded` with output URL and latency/cost
 - or `failed` after retries (`WORKER_MAX_RETRIES`)
 
+## System design
+
+```mermaid
+flowchart LR
+    U[Client / App / cURL] --> API[api-go\nGeneration API\n:8080]
+
+    API -->|POST /route| R[router-rust\nModel Router\n:8081]
+    R --> DB[(PostgreSQL)]
+
+    API --> DB
+    API --> Q[(Redis\nList: generation_jobs)]
+
+    W[worker-rust\nQueue Worker\n:8082 health] --> Q
+    W --> DB
+
+    DB --> T1[generations]
+    DB --> T2[routing_decisions]
+    DB --> T3[generation_status_events]
+    DB --> T4[provider_requests]
+    DB --> T5[generation_feedback]
+    DB --> T6[model_registry + routing_policies]
+
+    API -->|GET /v1/generations*| U
+    U -->|POST feedback| API
+```
+
+### Components
+
+- `api-go`: request validation, idempotency, router call, DB writes, queue publish, status APIs
+- `router-rust`: model filtering and weighted scoring for selected/fallback model
+- `worker-rust`: queue consumer, lifecycle transitions, retries, mock provider execution
+- `PostgreSQL`: persistent state for generations, decisions, events, provider requests, feedback
+- `Redis`: async job queue used between API and worker
+
 ## Repo layout
 
 - `apps/router-rust`: Rust routing engine
