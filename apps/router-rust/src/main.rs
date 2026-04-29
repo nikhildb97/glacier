@@ -7,7 +7,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
-use std::{cmp::Ordering, env, net::SocketAddr, sync::Arc};
+use std::{cmp::Ordering, env, net::SocketAddr, sync::Arc, time::Duration};
 use tracing::info;
 use uuid::Uuid;
 
@@ -109,6 +109,7 @@ struct ScoredModel {
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
+    checks: serde_json::Value,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -180,8 +181,32 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse { status: "ok" })
+async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, Json<HealthResponse>) {
+    let db_check = check_db(&state.db).await;
+    let healthy = db_check == "ok";
+    let status = if healthy { "ok" } else { "degraded" };
+    let code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(HealthResponse {
+            status,
+            checks: serde_json::json!({ "db": db_check }),
+        }),
+    )
+}
+
+/// Run SELECT 1 against the pool with a 1-second timeout. Never blocks.
+/// Returns "ok" on success, a stringified diagnostic otherwise.
+async fn check_db(db: &PgPool) -> String {
+    match tokio::time::timeout(Duration::from_secs(1), sqlx::query("SELECT 1").execute(db)).await {
+        Ok(Ok(_)) => "ok".to_string(),
+        Ok(Err(e)) => format!("error: {e}"),
+        Err(_) => "timeout".to_string(),
+    }
 }
 
 async fn route_handler(

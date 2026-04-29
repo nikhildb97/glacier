@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
-use axum::{routing::get, Json, Router};
+use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use std::{env, net::SocketAddr, time::Duration};
+use std::{env, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
         "worker-rust started"
     );
 
-    let health_task = tokio::spawn(run_health_server(state.worker_port));
+    let health_task = tokio::spawn(run_health_server(Arc::new(state.clone())));
     let worker_task = tokio::spawn(run_worker_loop(state.clone()));
 
     tokio::select! {
@@ -153,8 +153,11 @@ async fn run_worker_loop(state: AppState) -> Result<()> {
     }
 }
 
-async fn run_health_server(port: u16) -> Result<()> {
-    let app = Router::new().route("/health", get(worker_health));
+async fn run_health_server(state: Arc<AppState>) -> Result<()> {
+    let port = state.worker_port;
+    let app = Router::new()
+        .route("/health", get(worker_health))
+        .with_state(state);
     let addr: SocketAddr = format!("0.0.0.0:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(addr = %addr, "worker health server listening");
@@ -162,8 +165,50 @@ async fn run_health_server(port: u16) -> Result<()> {
     Ok(())
 }
 
-async fn worker_health() -> Json<serde_json::Value> {
-    Json(json!({ "status": "ok" }))
+async fn worker_health(
+    State(state): State<Arc<AppState>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let db_check = check_db(&state.db).await;
+    let redis_check = check_redis(&state.redis).await;
+    let healthy = db_check == "ok" && redis_check == "ok";
+    let status = if healthy { "ok" } else { "degraded" };
+    let code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(json!({
+            "status": status,
+            "checks": { "db": db_check, "redis": redis_check },
+        })),
+    )
+}
+
+/// Run SELECT 1 against the pool with a 1-second timeout.
+async fn check_db(db: &PgPool) -> String {
+    match tokio::time::timeout(Duration::from_secs(1), sqlx::query("SELECT 1").execute(db)).await {
+        Ok(Ok(_)) => "ok".to_string(),
+        Ok(Err(e)) => format!("error: {e}"),
+        Err(_) => "timeout".to_string(),
+    }
+}
+
+/// PING redis with a 1-second timeout. Uses a fresh multiplexed connection
+/// so a stuck connection in the main pool doesn't poison the health check.
+async fn check_redis(client: &redis::Client) -> String {
+    let fut = async {
+        let mut conn = client.get_multiplexed_async_connection().await?;
+        redis::cmd("PING")
+            .query_async::<_, String>(&mut conn)
+            .await
+    };
+    match tokio::time::timeout(Duration::from_secs(1), fut).await {
+        Ok(Ok(_)) => "ok".to_string(),
+        Ok(Err(e)) => format!("error: {e}"),
+        Err(_) => "timeout".to_string(),
+    }
 }
 
 fn load_first_available_env_files(paths: &[&str]) {

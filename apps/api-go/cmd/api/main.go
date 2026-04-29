@@ -303,8 +303,51 @@ func loadConfig() (config, error) {
 	return cfg, nil
 }
 
-func (s *appState) health(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+func (s *appState) health(w http.ResponseWriter, r *http.Request) {
+	dbStatus := s.checkDB(r.Context())
+	redisStatus := s.checkRedis(r.Context())
+
+	healthy := dbStatus == "ok" && redisStatus == "ok"
+	overall := "ok"
+	code := http.StatusOK
+	if !healthy {
+		overall = "degraded"
+		code = http.StatusServiceUnavailable
+	}
+	writeJSON(w, code, map[string]any{
+		"status": overall,
+		"checks": map[string]string{
+			"db":    dbStatus,
+			"redis": redisStatus,
+		},
+	})
+}
+
+// checkDB runs SELECT 1 against the pgx pool with a 1s deadline. Never blocks
+// the request on a stuck connection — a timeout is reported as "timeout".
+func (s *appState) checkDB(parent context.Context) string {
+	ctx, cancel := context.WithTimeout(parent, 1*time.Second)
+	defer cancel()
+	if err := s.db.Ping(ctx); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "timeout"
+		}
+		return "error: " + err.Error()
+	}
+	return "ok"
+}
+
+// checkRedis PINGs redis with a 1s deadline.
+func (s *appState) checkRedis(parent context.Context) string {
+	ctx, cancel := context.WithTimeout(parent, 1*time.Second)
+	defer cancel()
+	if err := s.redis.Ping(ctx).Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "timeout"
+		}
+		return "error: " + err.Error()
+	}
+	return "ok"
 }
 
 func (s *appState) createGeneration(w http.ResponseWriter, r *http.Request) {
