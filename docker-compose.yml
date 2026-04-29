@@ -80,7 +80,7 @@ services:
       [
         "sh",
         "-lc",
-        "psql -h postgres -U glacier -d glacier -f db/migrations/001_init.sql && psql -h postgres -U glacier -d glacier -f db/seeds/001_seed.sql"
+        "set -e; for f in db/migrations/*.sql; do psql -h postgres -U glacier -d glacier -v ON_ERROR_STOP=1 -f \"$f\"; done; psql -h postgres -U glacier -d glacier -v ON_ERROR_STOP=1 -f db/seeds/001_seed.sql"
       ]
     volumes:
       - .:/workspace

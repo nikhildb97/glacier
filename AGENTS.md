@@ -12,7 +12,7 @@ client -> api-go (:8080) -> router-rust (:8081) -> Postgres
                        \-> Redis (list: generation_jobs) -> worker-rust (:8082) -> Postgres
 ```
 
-Lifecycle: `queued -> running -> succeeded | failed`. Worker retries up to `WORKER_MAX_RETRIES`; mock provider forces a failure when the prompt contains `fail` (case-insensitive).
+Lifecycle: `queued -> running -> succeeded | failed`. Worker retries up to `WORKER_MAX_RETRIES`; mock provider forces a failure when the prompt contains `fail` (case-insensitive). **Outbox**: api-go writes a `generation_outbox` row with the Redis job JSON in the same transaction as the generation; if `RPUSH` fails, the generation stays `queued` and the worker’s outbox pump retries Redis. **Reaper**: the worker periodically fails `generations` stuck in `running` past `RUNNING_TIMEOUT_SECONDS` and stale `provider_requests` rows.
 
 ## Repo layout
 
@@ -34,8 +34,10 @@ cp .env.example .env
 brew services start postgresql@16 redis
 psql -d postgres -c "CREATE ROLE glacier WITH LOGIN PASSWORD 'glacier';" || true
 psql -d postgres -c "CREATE DATABASE glacier OWNER glacier;" || true
-psql "postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable" -f db/migrations/001_init.sql
-psql "postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable" -f db/seeds/001_seed.sql
+for f in db/migrations/*.sql; do
+  psql "postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable" -v ON_ERROR_STOP=1 -f "$f"
+done
+psql "postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable" -v ON_ERROR_STOP=1 -f db/seeds/001_seed.sql
 ```
 
 Or via Docker: `make up && make migrate && make logs`.
@@ -52,8 +54,8 @@ cd apps/worker-rust && cargo run         # :8082
 
 Build / format / lint conventions:
 
-- **Go**: `go build ./...`, `go vet ./...`, `gofmt -w .` (or `goimports`). No test suite present yet — when adding tests, place them next to source as `*_test.go`.
-- **Rust**: `cargo build` (workspace) or `cargo build -p router-rust`. Use `cargo fmt` and `cargo clippy --all-targets` before committing. No tests present yet — add `#[cfg(test)] mod tests` blocks in the same file or a `tests/` dir for integration tests.
+- **Go**: `go build ./...`, `go vet ./...`, `gofmt -w .` (or `goimports`). Unit tests in `cmd/api/main_test.go` (`go test -race ./...`). Add new tests next to source as `*_test.go`.
+- **Rust**: `cargo build` (workspace) or `cargo build -p router-rust`. Use `cargo fmt` and `cargo clippy --all-targets` before committing. Unit tests live in `#[cfg(test)]` blocks in each crate’s `main.rs` (`cargo test --workspace`).
 - **SQL**: never edit `001_init.sql` in place after it has been applied — add a new numbered migration (`002_*.sql`) instead.
 
 ## Health checks

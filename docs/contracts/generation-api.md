@@ -15,6 +15,8 @@ Request:
 }
 ```
 
+Optional header: `traceparent` (W3C trace context) — when present, it is copied into the Redis job payload for worker-side correlation/logging.
+
 Response:
 ```json
 {
@@ -24,9 +26,14 @@ Response:
   "fallback_model": "replicate_video_model_1",
   "estimated_cost_cents": 72,
   "estimated_latency_seconds": 90,
-  "reason": "Best product ad quality within budget and reliability constraints"
+  "reason": "Best product ad quality within budget and reliability constraints",
+  "policy_used": "balanced"
 }
 ```
+
+`policy_used` is the routing policy name whose weights were actually applied (equals `priority` when that policy exists; otherwise falls back to `balanced`).
+
+**Enqueue behavior**: a `generation_outbox` row is written in the same database transaction as the generation. If Redis `RPUSH` fails, the API still returns `201` with `status: "queued"`; the worker’s outbox pump retries Redis until the row’s `enqueued_at` is set.
 
 ## GET /v1/generations?status=running&limit=20
 Response:
@@ -84,6 +91,8 @@ Response:
 ```
 
 ## POST /v1/generations/{id}/feedback
+
+Upserts feedback for `(generation_id, user_id)`: a second POST replaces the prior row (HTTP `200` with `{"status":"ok"}`).
 ```json
 {
   "visual_quality_score": 5,
