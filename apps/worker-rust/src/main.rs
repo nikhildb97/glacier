@@ -171,6 +171,43 @@ fn load_first_available_env_files(paths: &[&str]) {
     }
 }
 
+/// Pure helpers extracted from inline logic to make worker behavior unit-testable.
+///
+/// `derive_provider` extracts the provider name from a model slug.
+/// Slugs follow the convention `provider_model_variant` (e.g., `runway_gen3`),
+/// so we split on `_` and take the first segment. Slugs without underscores
+/// (e.g., `kling-1.5`) return the whole slug as the provider — pinned by tests.
+fn derive_provider(slug: &str) -> &str {
+    slug.split('_').next().unwrap_or("mock")
+}
+
+/// Returns true if the prompt should force a mock-provider failure.
+///
+/// **Substring match (case-insensitive)**: any prompt containing the letters
+/// "fail" anywhere triggers a failure. This includes prompts like
+/// "failsafe demonstration" — known footgun, kept for Phase 1 simplicity.
+fn should_force_failure(prompt: &str) -> bool {
+    prompt.to_lowercase().contains("fail")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RetryDecision {
+    Retry { next: i32 },
+    Terminal { attempts: i32 },
+}
+
+/// Decides whether to retry a failed generation given the current retry count
+/// and max-retries configuration. `next` is the new retry_count to persist on
+/// retry; `attempts` is the total number of attempts made before giving up.
+fn compute_retry_decision(retry_count: i32, max_retries: i32) -> RetryDecision {
+    let next = retry_count + 1;
+    if next <= max_retries {
+        RetryDecision::Retry { next }
+    } else {
+        RetryDecision::Terminal { attempts: next }
+    }
+}
+
 async fn process_next_job(state: &AppState) -> Result<()> {
     let mut conn = state
         .redis
@@ -220,12 +257,7 @@ async fn process_next_job(state: &AppState) -> Result<()> {
         mark_generation_running(state, generation_id).await?;
     }
 
-    let provider = payload
-        .selected_model
-        .split('_')
-        .next()
-        .unwrap_or("mock")
-        .to_string();
+    let provider = derive_provider(&payload.selected_model).to_string();
 
     let started = Instant::now();
     let provider_result = run_mock_provider(state, generation_id, &provider, &payload).await;
@@ -355,8 +387,11 @@ async fn handle_generation_failure(
     generation: &GenerationState,
     reason: &str,
 ) -> Result<()> {
-    let next_retry = generation.retry_count + 1;
-    let should_retry = next_retry <= state.max_retries;
+    let decision = compute_retry_decision(generation.retry_count, state.max_retries);
+    let (next_retry, should_retry) = match decision {
+        RetryDecision::Retry { next } => (next, true),
+        RetryDecision::Terminal { attempts } => (attempts, false),
+    };
 
     let mut tx = state.db.begin().await?;
     if should_retry {
@@ -482,7 +517,7 @@ async fn run_mock_provider(
 
     tokio::time::sleep(Duration::from_millis(1200)).await;
 
-    let should_fail = payload.prompt.to_lowercase().contains("fail");
+    let should_fail = should_force_failure(&payload.prompt);
 
     if should_fail {
         let error_message = "mock provider forced failure by prompt keyword";
