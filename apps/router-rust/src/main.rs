@@ -598,4 +598,156 @@ mod tests {
 
         assert_eq!(scored[0].model.model_slug, "b");
     }
+
+    // ---- validate_request ----------------------------------------------------
+
+    fn req(
+        prompt: &str,
+        duration: i32,
+        aspect: &str,
+        budget: Option<i32>,
+        input: &str,
+    ) -> RouteRequest {
+        RouteRequest {
+            prompt: prompt.into(),
+            intent: "product_ad".into(),
+            priority: "balanced".into(),
+            duration_seconds: duration,
+            aspect_ratio: aspect.into(),
+            budget_limit_cents: budget,
+            input_type: input.into(),
+        }
+    }
+
+    #[test]
+    fn validate_request_rejects_empty_prompt() {
+        let r = req("   ", 5, "9:16", None, "text");
+        assert!(matches!(
+            validate_request(&r),
+            Err(AppError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn validate_request_rejects_zero_duration() {
+        let r = req("p", 0, "9:16", None, "text");
+        assert!(matches!(
+            validate_request(&r),
+            Err(AppError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn validate_request_rejects_over_max_duration() {
+        let r = req("p", 31, "9:16", None, "text");
+        assert!(matches!(
+            validate_request(&r),
+            Err(AppError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn validate_request_accepts_max_duration() {
+        let r = req("p", 30, "9:16", None, "text");
+        assert!(validate_request(&r).is_ok());
+    }
+
+    #[test]
+    fn validate_request_rejects_empty_input_type() {
+        let r = req("p", 5, "9:16", None, "");
+        assert!(matches!(
+            validate_request(&r),
+            Err(AppError::InvalidRequest(_))
+        ));
+    }
+
+    // ---- estimate_cost_cents -------------------------------------------------
+
+    #[test]
+    fn estimate_cost_cents_at_baseline_duration() {
+        assert_eq!(estimate_cost_cents(50, 5), 50);
+    }
+
+    #[test]
+    fn estimate_cost_cents_scales_linearly_with_duration() {
+        assert_eq!(estimate_cost_cents(50, 10), 100);
+        assert_eq!(estimate_cost_cents(50, 30), 300);
+    }
+
+    #[test]
+    fn estimate_cost_cents_ceils_fractional_results() {
+        // 50 * 7 / 5 = 70.0 exactly; pick a case that actually requires ceil.
+        // 50 * 1 / 5 = 10.0 exactly. 33 * 1 / 5 = 6.6 -> ceil = 7.
+        assert_eq!(estimate_cost_cents(33, 1), 7);
+    }
+
+    // ---- normalize_quality ---------------------------------------------------
+
+    #[test]
+    fn normalize_quality_clamps_above_ten() {
+        assert!((normalize_quality(12.0) - 1.0).abs() < f64::EPSILON);
+    }
+
+    // ---- normalize_lower_is_better ------------------------------------------
+
+    #[test]
+    fn normalize_lower_is_better_returns_one_when_min_equals_max() {
+        assert!((normalize_lower_is_better(50.0, 50.0, 50.0) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn normalize_lower_is_better_midpoint() {
+        assert!((normalize_lower_is_better(70.0, 40.0, 100.0) - 0.5).abs() < f64::EPSILON);
+    }
+
+    // ---- score_models: use_case_match floor ---------------------------------
+
+    #[test]
+    fn use_case_match_floor_when_intent_not_in_best_for() {
+        let m = model("a", 50, 100, 8.0, 0.9, vec!["product_ad"]);
+        let mut r = req("p", 5, "9:16", None, "text");
+        r.intent = "unknown_intent".into();
+        let weights = Weights {
+            quality: 0.0,
+            cost: 0.0,
+            latency: 0.0,
+            use_case_match: 1.0,
+            reliability: 0.0,
+        };
+        let scored = score_models(&[m], &r, weights);
+        assert!((scored[0].final_score - 0.3).abs() < f64::EPSILON);
+    }
+
+    // ---- apply_hard_filters: per-clause coverage -----------------------------
+
+    #[test]
+    fn apply_hard_filters_drops_on_input_type_mismatch() {
+        let mut m = model("a", 50, 100, 8.0, 0.9, vec!["product_ad"]);
+        m.input_types = vec!["video".to_string()];
+        let r = req("p", 5, "9:16", None, "text");
+        assert!(apply_hard_filters(&[m], &r, 0.0).is_empty());
+    }
+
+    #[test]
+    fn apply_hard_filters_drops_on_aspect_ratio_mismatch() {
+        let mut m = model("a", 50, 100, 8.0, 0.9, vec!["product_ad"]);
+        m.aspect_ratios = vec!["16:9".to_string()];
+        let r = req("p", 5, "9:16", None, "text");
+        assert!(apply_hard_filters(&[m], &r, 0.0).is_empty());
+    }
+
+    #[test]
+    fn apply_hard_filters_drops_when_duration_exceeds_max() {
+        let mut m = model("a", 50, 100, 8.0, 0.9, vec!["product_ad"]);
+        m.max_duration_seconds = 5;
+        let r = req("p", 10, "9:16", None, "text");
+        assert!(apply_hard_filters(&[m], &r, 0.0).is_empty());
+    }
+
+    #[test]
+    fn apply_hard_filters_skips_budget_check_when_none() {
+        let m = model("a", 999, 100, 8.0, 0.9, vec!["product_ad"]);
+        let r = req("p", 5, "9:16", None, "text");
+        assert_eq!(apply_hard_filters(&[m], &r, 0.0).len(), 1);
+    }
 }
