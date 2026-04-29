@@ -38,6 +38,8 @@ struct RouteResponse {
     estimated_latency_seconds: i32,
     reason: String,
     decision_version: String,
+    /// Routing policy weights actually applied (may differ from `priority` in the request when unknown).
+    policy_used: String,
     candidates: Vec<CandidateScore>,
     weights: Weights,
 }
@@ -85,6 +87,9 @@ struct ModelRecord {
     quality_score: f64,
     reliability_score: f64,
     is_active: bool,
+    /// Baseline duration (seconds) for interpreting `avg_cost_cents` and (when enabled) latency scaling.
+    cost_baseline_seconds: i32,
+    latency_scales_with_duration: bool,
 }
 
 #[derive(Debug, FromRow)]
@@ -176,9 +181,18 @@ async fn main() -> anyhow::Result<()> {
     info!("router-rust listening on {addr}");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => info!("router-rust received shutdown signal"),
+        Err(err) => info!(%err, "router-rust failed to listen for shutdown signal"),
+    }
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, Json<HealthResponse>) {
@@ -215,7 +229,7 @@ async fn route_handler(
 ) -> Result<Json<RouteResponse>, AppError> {
     validate_request(&req)?;
 
-    let policy = load_policy(&state.db, &req.priority).await?;
+    let (policy, policy_used) = load_policy(&state.db, &req.priority).await?;
     let models = load_active_models(&state.db).await?;
 
     let effective_reliability_floor = state.reliability_floor.max(policy.reliability_floor);
@@ -240,7 +254,13 @@ async fn route_handler(
     let selected = scored.first().ok_or(AppError::NoRoutableModel)?;
     let fallback = scored.get(1);
 
-    let reason = build_reason(selected, fallback, &req.priority, req.budget_limit_cents);
+    let reason = build_reason(
+        selected,
+        fallback,
+        &req.priority,
+        req.budget_limit_cents,
+        &policy_used,
+    );
 
     let response = RouteResponse {
         selected_model_id: selected.model.id,
@@ -251,6 +271,7 @@ async fn route_handler(
         estimated_latency_seconds: selected.estimated_latency_seconds,
         reason,
         decision_version: "v1".to_string(),
+        policy_used: policy_used.clone(),
         candidates: scored
             .into_iter()
             .map(|s| CandidateScore {
@@ -294,7 +315,10 @@ fn validate_request(req: &RouteRequest) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn load_policy(db: &PgPool, priority: &str) -> Result<RoutingPolicyRow, sqlx::Error> {
+async fn load_policy(
+    db: &PgPool,
+    priority: &str,
+) -> Result<(RoutingPolicyRow, String), sqlx::Error> {
     let maybe = sqlx::query_as::<_, RoutingPolicyRow>(
         r#"
         SELECT
@@ -313,10 +337,16 @@ async fn load_policy(db: &PgPool, priority: &str) -> Result<RoutingPolicyRow, sq
     .await?;
 
     if let Some(row) = maybe {
-        return Ok(row);
+        return Ok((row, priority.to_string()));
     }
 
-    sqlx::query_as::<_, RoutingPolicyRow>(
+    info!(
+        requested_priority = %priority,
+        fallback_policy = "balanced",
+        "routing policy not found; using balanced weights"
+    );
+
+    let row = sqlx::query_as::<_, RoutingPolicyRow>(
         r#"
         SELECT
             quality_weight,
@@ -330,7 +360,8 @@ async fn load_policy(db: &PgPool, priority: &str) -> Result<RoutingPolicyRow, sq
         "#,
     )
     .fetch_one(db)
-    .await
+    .await?;
+    Ok((row, "balanced".to_string()))
 }
 
 async fn load_active_models(db: &PgPool) -> Result<Vec<ModelRecord>, sqlx::Error> {
@@ -349,7 +380,9 @@ async fn load_active_models(db: &PgPool) -> Result<Vec<ModelRecord>, sqlx::Error
             avg_cost_cents,
             quality_score,
             reliability_score,
-            is_active
+            is_active,
+            cost_baseline_seconds,
+            latency_scales_with_duration
         FROM model_registry
         WHERE is_active = true
           AND output_type = 'video'
@@ -372,7 +405,11 @@ fn apply_hard_filters(
         .filter(|m| m.reliability_score >= reliability_floor)
         .filter(|m| {
             if let Some(budget) = req.budget_limit_cents {
-                estimate_cost_cents(m.avg_cost_cents, req.duration_seconds) <= budget
+                estimate_cost_cents(
+                    m.avg_cost_cents,
+                    req.duration_seconds,
+                    m.cost_baseline_seconds,
+                ) <= budget
             } else {
                 true
             }
@@ -384,9 +421,18 @@ fn apply_hard_filters(
 fn score_models(models: &[ModelRecord], req: &RouteRequest, weights: Weights) -> Vec<ScoredModel> {
     let estimated_costs: Vec<i32> = models
         .iter()
-        .map(|m| estimate_cost_cents(m.avg_cost_cents, req.duration_seconds))
+        .map(|m| {
+            estimate_cost_cents(
+                m.avg_cost_cents,
+                req.duration_seconds,
+                m.cost_baseline_seconds,
+            )
+        })
         .collect();
-    let estimated_latencies: Vec<i32> = models.iter().map(|m| m.avg_latency_seconds).collect();
+    let estimated_latencies: Vec<i32> = models
+        .iter()
+        .map(|m| estimate_latency_seconds(m, req.duration_seconds))
+        .collect();
 
     let min_cost = estimated_costs.iter().copied().min().unwrap_or(0);
     let max_cost = estimated_costs.iter().copied().max().unwrap_or(0);
@@ -397,9 +443,12 @@ fn score_models(models: &[ModelRecord], req: &RouteRequest, weights: Weights) ->
     let mut scored = models
         .iter()
         .map(|model| {
-            let estimated_cost_cents =
-                estimate_cost_cents(model.avg_cost_cents, req.duration_seconds);
-            let estimated_latency_seconds = model.avg_latency_seconds;
+            let estimated_cost_cents = estimate_cost_cents(
+                model.avg_cost_cents,
+                req.duration_seconds,
+                model.cost_baseline_seconds,
+            );
+            let estimated_latency_seconds = estimate_latency_seconds(model, req.duration_seconds);
 
             let quality = normalize_quality(model.quality_score);
             let cost = normalize_lower_is_better(
@@ -465,9 +514,24 @@ fn compare_scored_models(a: &ScoredModel, b: &ScoredModel) -> Ordering {
         .then_with(|| a.model.model_slug.cmp(&b.model.model_slug))
 }
 
-fn estimate_cost_cents(avg_cost_cents_for_5s: i32, duration_seconds: i32) -> i32 {
-    let scaled = (avg_cost_cents_for_5s as f64) * (duration_seconds as f64 / 5.0);
-    scaled.ceil() as i32
+fn estimate_cost_cents(avg_cost_cents: i32, duration_seconds: i32, baseline_seconds: i32) -> i32 {
+    if baseline_seconds <= 0 {
+        return 0;
+    }
+    let num = avg_cost_cents as i64 * duration_seconds as i64;
+    let den = baseline_seconds as i64;
+    ((num + den - 1) / den).max(0) as i32
+}
+
+fn estimate_latency_seconds(model: &ModelRecord, duration_seconds: i32) -> i32 {
+    let b = model.cost_baseline_seconds.max(1);
+    if model.latency_scales_with_duration {
+        let num = model.avg_latency_seconds as i64 * duration_seconds as i64;
+        let den = b as i64;
+        ((num + den - 1) / den).max(0) as i32
+    } else {
+        model.avg_latency_seconds
+    }
 }
 
 fn normalize_quality(value_0_to_10: f64) -> f64 {
@@ -486,10 +550,11 @@ fn build_reason(
     fallback: Option<&ScoredModel>,
     priority: &str,
     budget: Option<i32>,
+    policy_used: &str,
 ) -> String {
     let mut parts = vec![format!(
-        "Selected {} with score {:.3} for '{}' priority",
-        selected.model.model_slug, selected.final_score, priority
+        "Selected {} with score {:.3} for '{}' priority (policy: '{}')",
+        selected.model.model_slug, selected.final_score, priority, policy_used
     )];
 
     if let Some(budget) = budget {
@@ -546,6 +611,8 @@ mod tests {
             quality_score: quality,
             reliability_score: reliability,
             is_active: true,
+            cost_baseline_seconds: 5,
+            latency_scales_with_duration: false,
         }
     }
 
@@ -697,20 +764,23 @@ mod tests {
 
     #[test]
     fn estimate_cost_cents_at_baseline_duration() {
-        assert_eq!(estimate_cost_cents(50, 5), 50);
+        assert_eq!(estimate_cost_cents(50, 5, 5), 50);
     }
 
     #[test]
     fn estimate_cost_cents_scales_linearly_with_duration() {
-        assert_eq!(estimate_cost_cents(50, 10), 100);
-        assert_eq!(estimate_cost_cents(50, 30), 300);
+        assert_eq!(estimate_cost_cents(50, 10, 5), 100);
+        assert_eq!(estimate_cost_cents(50, 30, 5), 300);
     }
 
     #[test]
     fn estimate_cost_cents_ceils_fractional_results() {
-        // 50 * 7 / 5 = 70.0 exactly; pick a case that actually requires ceil.
-        // 50 * 1 / 5 = 10.0 exactly. 33 * 1 / 5 = 6.6 -> ceil = 7.
-        assert_eq!(estimate_cost_cents(33, 1), 7);
+        assert_eq!(estimate_cost_cents(33, 1, 5), 7);
+    }
+
+    #[test]
+    fn estimate_cost_respects_custom_baseline() {
+        assert_eq!(estimate_cost_cents(200, 5, 10), 100);
     }
 
     // ---- normalize_quality ---------------------------------------------------

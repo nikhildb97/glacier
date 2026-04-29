@@ -10,8 +10,10 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -83,6 +85,7 @@ type createGenerationResponse struct {
 	EstimatedCostCents      int     `json:"estimated_cost_cents"`
 	EstimatedLatencySeconds int     `json:"estimated_latency_seconds"`
 	Reason                  string  `json:"reason"`
+	PolicyUsed              string  `json:"policy_used"`
 }
 
 type getGenerationResponse struct {
@@ -159,6 +162,7 @@ type routerResponse struct {
 	EstimatedLatencySeconds int            `json:"estimated_latency_seconds"`
 	Reason                  string         `json:"reason"`
 	DecisionVersion         string         `json:"decision_version"`
+	PolicyUsed              string         `json:"policy_used"`
 	Candidates              []any          `json:"candidates"`
 	Weights                 map[string]any `json:"weights"`
 }
@@ -171,6 +175,7 @@ type generationSummary struct {
 	EstimatedCostCents      *int
 	EstimatedLatencySeconds *int
 	Reason                  string
+	PolicyUsed              string
 }
 
 type jobPayload struct {
@@ -185,6 +190,7 @@ type jobPayload struct {
 	SelectedModel  string  `json:"selected_model"`
 	FallbackModel  *string `json:"fallback_model"`
 	CreatedAt      string  `json:"created_at"`
+	Traceparent    string  `json:"traceparent,omitempty"`
 }
 
 type apiError struct {
@@ -267,9 +273,22 @@ func main() {
 
 	addr := ":" + cfg.apiPort
 	logger.Info("api-go listening", "addr", addr)
-	if err := http.ListenAndServe(addr, r); err != nil {
-		logger.Error("server failed", "error", err)
-		os.Exit(1)
+	srv := &http.Server{Addr: addr, Handler: r}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("server failed", "error", err)
+			os.Exit(1)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	<-stop
+	logger.Info("api-go shutdown signal received")
+	shCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shCtx); err != nil {
+		logger.Error("graceful shutdown failed", "error", err)
 	}
 }
 
@@ -404,7 +423,9 @@ func (s *appState) createGeneration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	generationID, err := s.insertGeneration(ctx, req, projectID, idempotencyKey, routeResp)
+	traceparent := strings.TrimSpace(r.Header.Get("traceparent"))
+
+	generationID, err := s.insertGeneration(ctx, req, projectID, idempotencyKey, routeResp, traceparent)
 	if err != nil {
 		if isUniqueViolation(err) && idempotencyKey != "" {
 			summary, lookupErr := s.findGenerationByIdempotencyKey(ctx, s.cfg.demoUserID, idempotencyKey)
@@ -418,11 +439,9 @@ func (s *appState) createGeneration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.enqueueGeneration(ctx, generationID, req, routeResp); err != nil {
-		s.logger.Error("enqueue failed", "generation_id", generationID, "error", err)
-		_ = s.markGenerationFailed(ctx, generationID, "failed to enqueue generation")
-		writeError(w, http.StatusInternalServerError, "failed to queue generation")
-		return
+	if err := s.enqueueGeneration(ctx, generationID, req, routeResp, traceparent); err != nil {
+		s.logger.Error("enqueue failed; outbox row retained for worker pump",
+			"generation_id", generationID, "error", err)
 	}
 
 	writeJSON(w, http.StatusCreated, createGenerationResponse{
@@ -433,6 +452,7 @@ func (s *appState) createGeneration(w http.ResponseWriter, r *http.Request) {
 		EstimatedCostCents:      routeResp.EstimatedCostCents,
 		EstimatedLatencySeconds: routeResp.EstimatedLatencySeconds,
 		Reason:                  routeResp.Reason,
+		PolicyUsed:              routeResp.PolicyUsed,
 	})
 }
 
@@ -708,6 +728,13 @@ func (s *appState) submitFeedback(w http.ResponseWriter, r *http.Request) {
 			text_feedback
 		)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (generation_id, user_id) DO UPDATE SET
+			visual_quality_score = EXCLUDED.visual_quality_score,
+			prompt_following_score = EXCLUDED.prompt_following_score,
+			motion_score = EXCLUDED.motion_score,
+			usefulness_score = EXCLUDED.usefulness_score,
+			would_use_again = EXCLUDED.would_use_again,
+			text_feedback = EXCLUDED.text_feedback
 	`
 	_, err = s.db.Exec(
 		ctx,
@@ -727,7 +754,7 @@ func (s *appState) submitFeedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) (routerResponse, error) {
@@ -842,7 +869,30 @@ func (s *appState) attemptRouterCall(ctx context.Context, body []byte) (routerRe
 			return routerResponse{}, false, &apiError{StatusCode: http.StatusBadGateway, Message: "router returned invalid fallback_model_id"}
 		}
 	}
+	if strings.TrimSpace(routeResp.PolicyUsed) == "" {
+		routeResp.PolicyUsed = req.Priority
+	}
 	return routeResp, false, nil
+}
+
+func (s *appState) queueJobBytes(generationID string, req createGenerationRequest, routeResp routerResponse, traceparent string) ([]byte, error) {
+	payload := jobPayload{
+		GenerationID:   generationID,
+		UserID:         s.cfg.demoUserID.String(),
+		ProjectID:      req.ProjectID,
+		Prompt:         req.Prompt,
+		Intent:         req.Intent,
+		Priority:       req.Priority,
+		DurationSecond: req.DurationSeconds,
+		AspectRatio:    req.AspectRatio,
+		SelectedModel:  routeResp.SelectedModelSlug,
+		FallbackModel:  routeResp.FallbackModelSlug,
+		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+	}
+	if traceparent != "" {
+		payload.Traceparent = traceparent
+	}
+	return json.Marshal(payload)
 }
 
 func (s *appState) insertGeneration(
@@ -851,6 +901,7 @@ func (s *appState) insertGeneration(
 	projectID uuid.UUID,
 	idempotencyKey string,
 	routeResp routerResponse,
+	traceparent string,
 ) (string, error) {
 	selectedModelID, err := uuid.Parse(routeResp.SelectedModelID)
 	if err != nil {
@@ -940,6 +991,7 @@ func (s *appState) insertGeneration(
 			prompt,
 			intent,
 			priority,
+			policy_used,
 			duration_seconds,
 			aspect_ratio,
 			budget_limit_cents,
@@ -953,7 +1005,7 @@ func (s *appState) insertGeneration(
 			weights
 		)
 		VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16
+			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
 		)
 	`
 	_, err = tx.Exec(
@@ -964,6 +1016,7 @@ func (s *appState) insertGeneration(
 		req.Prompt,
 		req.Intent,
 		req.Priority,
+		routeResp.PolicyUsed,
 		req.DurationSeconds,
 		req.AspectRatio,
 		req.BudgetLimitCents,
@@ -980,32 +1033,42 @@ func (s *appState) insertGeneration(
 		return "", err
 	}
 
+	payloadBytes, err := s.queueJobBytes(generationID.String(), req, routeResp, traceparent)
+	if err != nil {
+		return "", err
+	}
+	_, err = tx.Exec(
+		ctx,
+		`INSERT INTO generation_outbox (generation_id, payload) VALUES ($1, $2::jsonb)`,
+		generationID,
+		payloadBytes,
+	)
+	if err != nil {
+		return "", err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return "", err
 	}
 	return generationID.String(), nil
 }
 
-func (s *appState) enqueueGeneration(ctx context.Context, generationID string, req createGenerationRequest, routeResp routerResponse) error {
-	payload := jobPayload{
-		GenerationID:   generationID,
-		UserID:         s.cfg.demoUserID.String(),
-		ProjectID:      req.ProjectID,
-		Prompt:         req.Prompt,
-		Intent:         req.Intent,
-		Priority:       req.Priority,
-		DurationSecond: req.DurationSeconds,
-		AspectRatio:    req.AspectRatio,
-		SelectedModel:  routeResp.SelectedModelSlug,
-		FallbackModel:  routeResp.FallbackModelSlug,
-		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
-	}
-	data, err := json.Marshal(payload)
+func (s *appState) enqueueGeneration(ctx context.Context, generationID string, req createGenerationRequest, routeResp routerResponse, traceparent string) error {
+	data, err := s.queueJobBytes(generationID, req, routeResp, traceparent)
 	if err != nil {
 		return err
 	}
 
-	return s.redis.RPush(ctx, s.cfg.queueName, data).Err()
+	if err := s.redis.RPush(ctx, s.cfg.queueName, data).Err(); err != nil {
+		return err
+	}
+
+	parsedGenerationID, err := uuid.Parse(generationID)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(ctx, `UPDATE generation_outbox SET enqueued_at = now() WHERE generation_id = $1`, parsedGenerationID)
+	return err
 }
 
 func (s *appState) markGenerationFailed(ctx context.Context, generationID, message string) error {
@@ -1022,7 +1085,7 @@ func (s *appState) markGenerationFailed(ctx context.Context, generationID, messa
 
 	_, err = tx.Exec(
 		ctx,
-		`UPDATE generations SET status = 'failed', error_message = $2 WHERE id = $1`,
+		`UPDATE generations SET status = 'failed', error_message = $2, completed_at = now() WHERE id = $1`,
 		parsedGenerationID,
 		message,
 	)
@@ -1051,7 +1114,8 @@ func (s *appState) findGenerationByIdempotencyKey(ctx context.Context, userID uu
 			fm.model_slug,
 			g.estimated_cost_cents,
 			g.estimated_latency_seconds,
-			COALESCE(rd.reason, '')
+			COALESCE(rd.reason, ''),
+			COALESCE(rd.policy_used, g.priority, '')
 		FROM generations g
 		LEFT JOIN model_registry sm ON sm.id = g.selected_model_id
 		LEFT JOIN model_registry fm ON fm.id = g.fallback_model_id
@@ -1070,6 +1134,7 @@ func (s *appState) findGenerationByIdempotencyKey(ctx context.Context, userID uu
 		&summary.EstimatedCostCents,
 		&summary.EstimatedLatencySeconds,
 		&summary.Reason,
+		&summary.PolicyUsed,
 	)
 	return summary, err
 }
@@ -1098,6 +1163,7 @@ func buildCreateResponse(summary generationSummary) createGenerationResponse {
 		EstimatedCostCents:      intOrZero(summary.EstimatedCostCents),
 		EstimatedLatencySeconds: intOrZero(summary.EstimatedLatencySeconds),
 		Reason:                  summary.Reason,
+		PolicyUsed:              summary.PolicyUsed,
 	}
 }
 

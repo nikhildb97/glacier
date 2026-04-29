@@ -25,6 +25,7 @@ Response:
   "estimated_latency_seconds": 90,
   "reason": "Best weighted score for balanced mode within budget",
   "decision_version": "v1",
+  "policy_used": "balanced",
   "candidates": [
     {
       "model_id": "uuid",

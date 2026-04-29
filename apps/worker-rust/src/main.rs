@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::{env, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -26,6 +27,9 @@ struct AppState {
     max_retries: i32,
     mock_output_base_url: String,
     worker_port: u16,
+    reaper_interval: Duration,
+    outbox_poll_interval: Duration,
+    running_timeout: Duration,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -41,6 +45,8 @@ struct JobPayload {
     selected_model: String,
     fallback_model: Option<String>,
     created_at: String,
+    #[serde(default)]
+    traceparent: Option<String>,
 }
 
 #[derive(Debug)]
@@ -48,6 +54,12 @@ struct GenerationState {
     status: String,
     retry_count: i32,
     estimated_cost_cents: Option<i32>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingOutboxRow {
+    generation_id: Uuid,
+    payload: sqlx::types::Json<serde_json::Value>,
 }
 
 #[tokio::main]
@@ -109,6 +121,19 @@ async fn main() -> Result<()> {
         info!(pong = %pong, "redis connected");
     }
 
+    let reaper_interval_s = env::var("REAPER_INTERVAL_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(60);
+    let outbox_poll_s = env::var("OUTBOX_POLL_INTERVAL_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(3);
+    let running_timeout_s = env::var("RUNNING_TIMEOUT_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(300);
+
     let state = AppState {
         db,
         redis,
@@ -117,44 +142,195 @@ async fn main() -> Result<()> {
         max_retries,
         mock_output_base_url,
         worker_port,
+        reaper_interval: Duration::from_secs(reaper_interval_s),
+        outbox_poll_interval: Duration::from_secs(outbox_poll_s),
+        running_timeout: Duration::from_secs(running_timeout_s),
     };
 
     info!(
         queue = %state.queue_name,
         max_retries = state.max_retries,
         worker_port = state.worker_port,
+        reaper_interval_s,
+        outbox_poll_s,
+        running_timeout_s,
         "worker-rust started"
     );
 
-    let health_task = tokio::spawn(run_health_server(Arc::new(state.clone())));
-    let worker_task = tokio::spawn(run_worker_loop(state.clone()));
+    let (shutdown_tx, _) = broadcast::channel::<()>(1);
+    let shutdown_tx_ctrl = shutdown_tx.clone();
+    tokio::spawn(async move {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => {
+                info!("worker-rust received shutdown signal");
+                let _ = shutdown_tx_ctrl.send(());
+            }
+            Err(err) => error!(%err, "failed to listen for ctrl_c"),
+        }
+    });
 
-    tokio::select! {
-        result = worker_task => {
-            match result {
-                Ok(inner) => inner,
-                Err(err) => Err(anyhow::anyhow!("worker task join error: {err}")),
-            }
-        }
-        result = health_task => {
-            match result {
-                Ok(inner) => inner,
-                Err(err) => Err(anyhow::anyhow!("health task join error: {err}")),
-            }
-        }
-    }
+    let health_task = tokio::spawn(run_health_server(
+        Arc::new(state.clone()),
+        shutdown_tx.subscribe(),
+    ));
+    let worker_task = tokio::spawn(run_worker_loop(state.clone(), shutdown_tx.subscribe()));
+    let reaper_task = tokio::spawn(run_reaper_loop(state.clone(), shutdown_tx.subscribe()));
+    let outbox_task = tokio::spawn(run_outbox_loop(state.clone(), shutdown_tx.subscribe()));
+
+    let (h, w, r, o) = tokio::join!(health_task, worker_task, reaper_task, outbox_task);
+
+    h.map_err(|e| anyhow::anyhow!("health task join error: {e}"))??;
+    w.map_err(|e| anyhow::anyhow!("worker task join error: {e}"))??;
+    r.map_err(|e| anyhow::anyhow!("reaper task join error: {e}"))??;
+    o.map_err(|e| anyhow::anyhow!("outbox task join error: {e}"))??;
+
+    Ok(())
 }
 
-async fn run_worker_loop(state: AppState) -> Result<()> {
+async fn run_worker_loop(state: AppState, mut shutdown: broadcast::Receiver<()>) -> Result<()> {
     loop {
-        if let Err(err) = process_next_job(&state).await {
-            error!(error = %err, "worker iteration failed");
-            tokio::time::sleep(state.poll_interval).await;
+        tokio::select! {
+            _ = shutdown.recv() => {
+                info!("worker loop shutting down");
+                return Ok(());
+            }
+            job_result = process_next_job(&state) => {
+                if let Err(err) = job_result {
+                    error!(error = %err, "worker iteration failed");
+                    tokio::time::sleep(state.poll_interval).await;
+                }
+            }
         }
     }
 }
 
-async fn run_health_server(state: Arc<AppState>) -> Result<()> {
+async fn run_reaper_loop(state: AppState, mut shutdown: broadcast::Receiver<()>) -> Result<()> {
+    loop {
+        tokio::select! {
+            _ = shutdown.recv() => {
+                info!("reaper loop shutting down");
+                return Ok(());
+            }
+            _ = tokio::time::sleep(state.reaper_interval) => {
+                if let Err(err) = reap_stuck_jobs(&state).await {
+                    error!(error = %err, "reaper iteration failed");
+                }
+            }
+        }
+    }
+}
+
+async fn run_outbox_loop(state: AppState, mut shutdown: broadcast::Receiver<()>) -> Result<()> {
+    loop {
+        tokio::select! {
+            _ = shutdown.recv() => {
+                info!("outbox pump shutting down");
+                return Ok(());
+            }
+            _ = tokio::time::sleep(state.outbox_poll_interval) => {
+                if let Err(err) = pump_generation_outbox(&state).await {
+                    error!(error = %err, "outbox pump iteration failed");
+                }
+            }
+        }
+    }
+}
+
+async fn reap_stuck_jobs(state: &AppState) -> Result<()> {
+    let secs = state.running_timeout.as_secs().max(1) as i64;
+    let gen_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        UPDATE generations
+        SET status = 'failed',
+            error_message = 'timed out in running state',
+            completed_at = now(),
+            started_at = NULL
+        WHERE status = 'running'
+          AND started_at IS NOT NULL
+          AND started_at < now() - ($1::bigint * interval '1 second')
+        RETURNING id
+        "#,
+    )
+    .bind(secs)
+    .fetch_all(&state.db)
+    .await?;
+
+    for gid in gen_ids.iter() {
+        sqlx::query(
+            r#"
+            INSERT INTO generation_status_events (generation_id, status, message)
+            VALUES ($1, 'failed', 'Reaper: timed out in running state')
+            "#,
+        )
+        .bind(gid)
+        .execute(&state.db)
+        .await?;
+        warn!(generation_id = %gid, "reaper marked generation failed (running timeout)");
+    }
+
+    let pr_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        UPDATE provider_requests
+        SET status = 'failed',
+            error_message = 'timed out (orphaned provider request)',
+            completed_at = now()
+        WHERE status = 'running'
+          AND started_at IS NOT NULL
+          AND started_at < now() - ($1::bigint * interval '1 second')
+        RETURNING id
+        "#,
+    )
+    .bind(secs)
+    .fetch_all(&state.db)
+    .await?;
+
+    for pid in pr_ids.iter() {
+        warn!(provider_request_id = %pid, "reaper marked provider_request failed");
+    }
+
+    Ok(())
+}
+
+async fn pump_generation_outbox(state: &AppState) -> Result<()> {
+    let rows: Vec<PendingOutboxRow> = sqlx::query_as(
+        r#"
+        SELECT generation_id, payload
+        FROM generation_outbox
+        WHERE enqueued_at IS NULL
+        ORDER BY created_at ASC
+        LIMIT 50
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    for row in rows {
+        let generation_id = row.generation_id;
+        let data = serde_json::to_string(&*row.payload).context("serialize outbox payload")?;
+        let mut conn = state
+            .redis
+            .get_multiplexed_async_connection()
+            .await
+            .context("redis connection for outbox pump")?;
+        let _: i32 = conn
+            .rpush(&state.queue_name, data)
+            .await
+            .context("outbox RPUSH failed")?;
+        sqlx::query(r#"UPDATE generation_outbox SET enqueued_at = now() WHERE generation_id = $1"#)
+            .bind(generation_id)
+            .execute(&state.db)
+            .await
+            .context("outbox mark enqueued failed")?;
+        info!(generation_id = %generation_id, "outbox: pushed job to redis");
+    }
+
+    Ok(())
+}
+
+async fn run_health_server(
+    state: Arc<AppState>,
+    mut shutdown: broadcast::Receiver<()>,
+) -> Result<()> {
     let port = state.worker_port;
     let app = Router::new()
         .route("/health", get(worker_health))
@@ -162,7 +338,13 @@ async fn run_health_server(state: Arc<AppState>) -> Result<()> {
     let addr: SocketAddr = format!("0.0.0.0:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(addr = %addr, "worker health server listening");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.recv().await;
+            info!("worker health server graceful shutdown");
+        })
+        .await?;
+
     Ok(())
 }
 
@@ -254,6 +436,55 @@ fn compute_retry_decision(retry_count: i32, max_retries: i32) -> RetryDecision {
     }
 }
 
+#[derive(Debug)]
+enum MockWork {
+    Success {
+        provider_job_id: String,
+        request_payload: serde_json::Value,
+        response_payload: serde_json::Value,
+    },
+    Failure {
+        provider_job_id: String,
+        request_payload: serde_json::Value,
+        error_message: String,
+    },
+}
+
+async fn mock_provider_execution(payload: &JobPayload) -> MockWork {
+    let request_payload = json!({
+        "prompt": payload.prompt,
+        "intent": payload.intent,
+        "duration_seconds": payload.duration_seconds,
+        "aspect_ratio": payload.aspect_ratio,
+        "selected_model": payload.selected_model,
+        "fallback_model": payload.fallback_model,
+    });
+
+    let provider_job_id = format!("mock-{}", Uuid::new_v4());
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    if should_force_failure(&payload.prompt) {
+        return MockWork::Failure {
+            provider_job_id,
+            request_payload,
+            error_message: "mock provider forced failure by prompt keyword".to_string(),
+        };
+    }
+
+    let response_payload = json!({
+        "provider_job_id": provider_job_id,
+        "status": "accepted",
+        "note": "mock provider execution complete"
+    });
+
+    MockWork::Success {
+        provider_job_id,
+        request_payload,
+        response_payload,
+    }
+}
+
 async fn process_next_job(state: &AppState) -> Result<()> {
     let mut conn = state
         .redis
@@ -286,7 +517,12 @@ async fn process_next_job(state: &AppState) -> Result<()> {
         }
     };
 
-    info!(generation_id = %generation_id, selected_model = %payload.selected_model, "dequeued job");
+    info!(
+        generation_id = %generation_id,
+        selected_model = %payload.selected_model,
+        traceparent = ?payload.traceparent,
+        "dequeued job"
+    );
 
     let generation = fetch_generation(state, generation_id).await?;
     let Some(generation) = generation else {
@@ -311,28 +547,53 @@ async fn process_next_job(state: &AppState) -> Result<()> {
     let provider = derive_provider(&payload.selected_model).to_string();
 
     let started = Instant::now();
-    let provider_result = run_mock_provider(state, generation_id, &provider, &payload).await;
+    let work = mock_provider_execution(&payload).await;
     let latency_ms = started.elapsed().as_millis() as i32;
 
-    match provider_result {
-        Ok(()) => {
-            mark_generation_succeeded(
+    match work {
+        MockWork::Success {
+            provider_job_id,
+            request_payload,
+            response_payload,
+        } => {
+            persist_mock_success(
                 state,
                 generation_id,
+                &provider,
+                &provider_job_id,
+                &request_payload,
+                &response_payload,
                 generation.estimated_cost_cents.unwrap_or(0),
                 latency_ms,
             )
             .await?;
-            info!(generation_id = %generation_id, latency_ms, "generation succeeded");
+            info!(
+                generation_id = %generation_id,
+                provider_job_id = %provider_job_id,
+                provider = %provider,
+                latency_ms,
+                "generation succeeded (mock provider)"
+            );
         }
-        Err(err) => {
-            warn!(generation_id = %generation_id, error = %err, "provider execution failed");
-            handle_generation_failure(
+        MockWork::Failure {
+            provider_job_id,
+            request_payload,
+            error_message,
+        } => {
+            warn!(
+                generation_id = %generation_id,
+                error = %error_message,
+                "provider execution failed"
+            );
+            persist_mock_failure(
                 state,
                 generation_id,
+                &provider,
+                &provider_job_id,
+                &request_payload,
+                &error_message,
                 &payload,
                 &generation,
-                &err.to_string(),
             )
             .await?;
         }
@@ -375,7 +636,7 @@ async fn mark_generation_running(state: &AppState, generation_id: Uuid) -> Resul
     let result = sqlx::query(
         r#"
         UPDATE generations
-        SET status = 'running', error_message = NULL
+        SET status = 'running', error_message = NULL, started_at = now()
         WHERE id = $1 AND status = 'queued'
         "#,
     )
@@ -408,14 +669,43 @@ async fn mark_generation_running(state: &AppState, generation_id: Uuid) -> Resul
     Ok(true)
 }
 
-async fn mark_generation_succeeded(
+#[allow(clippy::too_many_arguments)]
+async fn persist_mock_success(
     state: &AppState,
     generation_id: Uuid,
+    provider: &str,
+    provider_job_id: &str,
+    request_payload: &serde_json::Value,
+    response_payload: &serde_json::Value,
     actual_cost_cents: i32,
     latency_ms: i32,
 ) -> Result<()> {
     let output_url = format!("{}/{}.mp4", state.mock_output_base_url, generation_id);
     let mut tx = state.db.begin().await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO provider_requests (
+            generation_id,
+            provider,
+            provider_job_id,
+            request_payload,
+            response_payload,
+            status,
+            error_message,
+            started_at,
+            completed_at
+        )
+        VALUES ($1, $2, $3, $4, $5, 'completed', NULL, now(), now())
+        "#,
+    )
+    .bind(generation_id)
+    .bind(provider)
+    .bind(provider_job_id)
+    .bind(request_payload)
+    .bind(response_payload)
+    .execute(&mut *tx)
+    .await?;
 
     let result = sqlx::query(
         r#"
@@ -430,7 +720,7 @@ async fn mark_generation_succeeded(
         "#,
     )
     .bind(generation_id)
-    .bind(output_url)
+    .bind(&output_url)
     .bind(actual_cost_cents)
     .bind(latency_ms)
     .execute(&mut *tx)
@@ -460,12 +750,16 @@ async fn mark_generation_succeeded(
     Ok(())
 }
 
-async fn handle_generation_failure(
+#[allow(clippy::too_many_arguments)]
+async fn persist_mock_failure(
     state: &AppState,
     generation_id: Uuid,
-    payload: &JobPayload,
+    provider: &str,
+    provider_job_id: &str,
+    request_payload: &serde_json::Value,
+    error_message: &str,
+    job_payload: &JobPayload,
     generation: &GenerationState,
-    reason: &str,
 ) -> Result<()> {
     let decision = compute_retry_decision(generation.retry_count, state.max_retries);
     let (next_retry, should_retry) = match decision {
@@ -474,19 +768,45 @@ async fn handle_generation_failure(
     };
 
     let mut tx = state.db.begin().await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO provider_requests (
+            generation_id,
+            provider,
+            provider_job_id,
+            request_payload,
+            response_payload,
+            status,
+            error_message,
+            started_at,
+            completed_at
+        )
+        VALUES ($1, $2, $3, $4, NULL, 'failed', $5, now(), now())
+        "#,
+    )
+    .bind(generation_id)
+    .bind(provider)
+    .bind(provider_job_id)
+    .bind(request_payload)
+    .bind(error_message)
+    .execute(&mut *tx)
+    .await?;
+
     let applied = if should_retry {
         let result = sqlx::query(
             r#"
             UPDATE generations
             SET status = 'queued',
                 retry_count = $2,
-                error_message = $3
+                error_message = $3,
+                started_at = NULL
             WHERE id = $1 AND status = 'running'
             "#,
         )
         .bind(generation_id)
         .bind(next_retry)
-        .bind(reason)
+        .bind(error_message)
         .execute(&mut *tx)
         .await?;
 
@@ -502,7 +822,7 @@ async fn handle_generation_failure(
             .bind(generation_id)
             .bind(format!(
                 "Retry {} queued after failure: {}",
-                next_retry, reason
+                next_retry, error_message
             ))
             .execute(&mut *tx)
             .await?;
@@ -521,7 +841,7 @@ async fn handle_generation_failure(
         )
         .bind(generation_id)
         .bind(next_retry)
-        .bind(reason)
+        .bind(error_message)
         .execute(&mut *tx)
         .await?;
 
@@ -537,7 +857,7 @@ async fn handle_generation_failure(
             .bind(generation_id)
             .bind(format!(
                 "Retries exhausted after {} attempts: {}",
-                next_retry, reason
+                next_retry, error_message
             ))
             .execute(&mut *tx)
             .await?;
@@ -549,8 +869,7 @@ async fn handle_generation_failure(
         tx.rollback().await?;
         warn!(
             generation_id = %generation_id,
-            should_retry,
-            "skipped failure transition (status changed concurrently)"
+            "skipped failure transition after mock failure (status changed concurrently)"
         );
         return Ok(());
     }
@@ -558,10 +877,18 @@ async fn handle_generation_failure(
     tx.commit().await?;
 
     if should_retry {
-        requeue_job(state, payload).await?;
-        info!(generation_id = %generation_id, retry_count = next_retry, "requeued generation after failure");
+        requeue_job(state, job_payload).await?;
+        info!(
+            generation_id = %generation_id,
+            retry_count = next_retry,
+            "requeued generation after failure"
+        );
     } else {
-        warn!(generation_id = %generation_id, retry_count = next_retry, "generation marked failed after retries exhausted");
+        warn!(
+            generation_id = %generation_id,
+            retry_count = next_retry,
+            "generation marked failed after retries exhausted"
+        );
     }
 
     Ok(())
@@ -579,97 +906,6 @@ async fn requeue_job(state: &AppState, payload: &JobPayload) -> Result<()> {
         .rpush(&state.queue_name, data)
         .await
         .context("failed to requeue job")?;
-
-    Ok(())
-}
-
-async fn run_mock_provider(
-    state: &AppState,
-    generation_id: Uuid,
-    provider: &str,
-    payload: &JobPayload,
-) -> Result<()> {
-    let request_payload = json!({
-        "prompt": payload.prompt,
-        "intent": payload.intent,
-        "duration_seconds": payload.duration_seconds,
-        "aspect_ratio": payload.aspect_ratio,
-        "selected_model": payload.selected_model,
-        "fallback_model": payload.fallback_model,
-    });
-
-    let provider_job_id = format!("mock-{}", Uuid::new_v4());
-
-    let provider_request_id: Uuid = sqlx::query_scalar(
-        r#"
-        INSERT INTO provider_requests (
-            generation_id,
-            provider,
-            provider_job_id,
-            request_payload,
-            status,
-            started_at
-        )
-        VALUES ($1, $2, $3, $4, 'running', now())
-        RETURNING id
-        "#,
-    )
-    .bind(generation_id)
-    .bind(provider)
-    .bind(&provider_job_id)
-    .bind(request_payload)
-    .fetch_one(&state.db)
-    .await?;
-
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-
-    let should_fail = should_force_failure(&payload.prompt);
-
-    if should_fail {
-        let error_message = "mock provider forced failure by prompt keyword";
-        sqlx::query(
-            r#"
-            UPDATE provider_requests
-            SET status = 'failed',
-                error_message = $2,
-                completed_at = now()
-            WHERE id = $1
-            "#,
-        )
-        .bind(provider_request_id)
-        .bind(error_message)
-        .execute(&state.db)
-        .await?;
-
-        anyhow::bail!(error_message);
-    }
-
-    let response_payload = json!({
-        "provider_job_id": provider_job_id,
-        "status": "accepted",
-        "note": "mock provider execution complete"
-    });
-
-    sqlx::query(
-        r#"
-        UPDATE provider_requests
-        SET status = 'completed',
-            response_payload = $2,
-            completed_at = now()
-        WHERE id = $1
-        "#,
-    )
-    .bind(provider_request_id)
-    .bind(response_payload)
-    .execute(&state.db)
-    .await?;
-
-    info!(
-        generation_id = %generation_id,
-        provider = %provider,
-        provider_request_id = %provider_request_id,
-        "mock provider execution recorded"
-    );
 
     Ok(())
 }
