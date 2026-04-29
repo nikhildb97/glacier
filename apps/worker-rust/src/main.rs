@@ -64,7 +64,8 @@ async fn main() -> Result<()> {
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL is required")?;
     let redis_addr = env::var("REDIS_ADDR").unwrap_or_else(|_| "localhost:6379".to_string());
     let redis_password = env::var("REDIS_PASSWORD").unwrap_or_default();
-    let queue_name = env::var("GENERATION_QUEUE_NAME").unwrap_or_else(|_| "generation_jobs".to_string());
+    let queue_name =
+        env::var("GENERATION_QUEUE_NAME").unwrap_or_else(|_| "generation_jobs".to_string());
     let poll_interval_ms = env::var("WORKER_POLL_INTERVAL_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -200,9 +201,8 @@ async fn check_db(db: &PgPool) -> String {
 async fn check_redis(client: &redis::Client) -> String {
     let fut = async {
         let mut conn = client.get_multiplexed_async_connection().await?;
-        redis::cmd("PING")
-            .query_async::<_, String>(&mut conn)
-            .await
+        let pong: String = redis::cmd("PING").query_async(&mut conn).await?;
+        Ok::<String, redis::RedisError>(pong)
     };
     match tokio::time::timeout(Duration::from_secs(1), fut).await {
         Ok(Ok(_)) => "ok".to_string(),
@@ -341,7 +341,10 @@ async fn process_next_job(state: &AppState) -> Result<()> {
     Ok(())
 }
 
-async fn fetch_generation(state: &AppState, generation_id: Uuid) -> Result<Option<GenerationState>> {
+async fn fetch_generation(
+    state: &AppState,
+    generation_id: Uuid,
+) -> Result<Option<GenerationState>> {
     let row = sqlx::query_as::<_, (String, i32, Option<i32>)>(
         r#"
         SELECT status, retry_count, estimated_cost_cents
@@ -353,11 +356,13 @@ async fn fetch_generation(state: &AppState, generation_id: Uuid) -> Result<Optio
     .fetch_optional(&state.db)
     .await?;
 
-    Ok(row.map(|(status, retry_count, estimated_cost_cents)| GenerationState {
-        status,
-        retry_count,
-        estimated_cost_cents,
-    }))
+    Ok(row.map(
+        |(status, retry_count, estimated_cost_cents)| GenerationState {
+            status,
+            retry_count,
+            estimated_cost_cents,
+        },
+    ))
 }
 
 /// Returns true when the UPDATE actually flipped queued -> running
@@ -495,7 +500,10 @@ async fn handle_generation_failure(
                 "#,
             )
             .bind(generation_id)
-            .bind(format!("Retry {} queued after failure: {}", next_retry, reason))
+            .bind(format!(
+                "Retry {} queued after failure: {}",
+                next_retry, reason
+            ))
             .execute(&mut *tx)
             .await?;
             true

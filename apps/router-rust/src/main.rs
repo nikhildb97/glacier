@@ -397,11 +397,16 @@ fn score_models(models: &[ModelRecord], req: &RouteRequest, weights: Weights) ->
     let mut scored = models
         .iter()
         .map(|model| {
-            let estimated_cost_cents = estimate_cost_cents(model.avg_cost_cents, req.duration_seconds);
+            let estimated_cost_cents =
+                estimate_cost_cents(model.avg_cost_cents, req.duration_seconds);
             let estimated_latency_seconds = model.avg_latency_seconds;
 
             let quality = normalize_quality(model.quality_score);
-            let cost = normalize_lower_is_better(estimated_cost_cents as f64, min_cost as f64, max_cost as f64);
+            let cost = normalize_lower_is_better(
+                estimated_cost_cents as f64,
+                min_cost as f64,
+                max_cost as f64,
+            );
             let latency = normalize_lower_is_better(
                 estimated_latency_seconds as f64,
                 min_latency as f64,
@@ -453,7 +458,10 @@ fn compare_scored_models(a: &ScoredModel, b: &ScoredModel) -> Ordering {
                 .unwrap_or(Ordering::Equal)
         })
         .then_with(|| a.estimated_cost_cents.cmp(&b.estimated_cost_cents))
-        .then_with(|| a.estimated_latency_seconds.cmp(&b.estimated_latency_seconds))
+        .then_with(|| {
+            a.estimated_latency_seconds
+                .cmp(&b.estimated_latency_seconds)
+        })
         .then_with(|| a.model.model_slug.cmp(&b.model.model_slug))
 }
 
