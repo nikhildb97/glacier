@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -154,6 +155,15 @@ func (e *apiError) Error() string {
 }
 
 func main() {
+	loadFirstAvailableEnvFiles(
+		".env",
+		"../../.env",
+		"../../../.env",
+		".env.example",
+		"../../.env.example",
+		"../../../.env.example",
+	)
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
 	cfg, err := loadConfig()
@@ -918,4 +928,10 @@ func getenv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func loadFirstAvailableEnvFiles(paths ...string) {
+	for _, path := range paths {
+		_ = godotenv.Overload(path)
+	}
 }

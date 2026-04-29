@@ -7,8 +7,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
-use std::{cmp::Ordering, collections::HashMap, env, net::SocketAddr, sync::Arc};
-use tracing::{error, info};
+use std::{cmp::Ordering, env, net::SocketAddr, sync::Arc};
+use tracing::info;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -140,6 +140,9 @@ impl IntoResponse for AppError {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+    let _ = dotenvy::from_filename(".env.example");
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
