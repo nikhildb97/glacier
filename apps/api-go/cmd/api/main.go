@@ -31,6 +31,12 @@ const (
 	defaultRouterTimout = 5 * time.Second
 )
 
+const (
+	maxPromptLength         = 8000
+	maxIdempotencyKeyLength = 128
+	maxTextFeedbackLength   = 4000
+)
+
 type config struct {
 	apiPort       string
 	databaseURL   string
@@ -990,6 +996,9 @@ func validateCreateGenerationRequest(req *createGenerationRequest) error {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return errors.New("prompt is required")
 	}
+	if len(req.Prompt) > maxPromptLength {
+		return fmt.Errorf("prompt exceeds max length (%d characters)", maxPromptLength)
+	}
 	if strings.TrimSpace(req.Intent) == "" {
 		return errors.New("intent is required")
 	}
@@ -1008,8 +1017,13 @@ func validateCreateGenerationRequest(req *createGenerationRequest) error {
 	if req.BudgetLimitCents != nil && *req.BudgetLimitCents < 0 {
 		return errors.New("budget_limit_cents must be non-negative")
 	}
-	if req.IdempotencyKey != "" && len(req.IdempotencyKey) > 128 {
-		return errors.New("idempotency_key must be at most 128 characters")
+	if req.IdempotencyKey != "" {
+		if strings.TrimSpace(req.IdempotencyKey) == "" {
+			return errors.New("idempotency_key must not be whitespace-only")
+		}
+		if len(req.IdempotencyKey) > maxIdempotencyKeyLength {
+			return fmt.Errorf("idempotency_key must be at most %d characters", maxIdempotencyKeyLength)
+		}
 	}
 	return nil
 }
@@ -1026,6 +1040,9 @@ func validateFeedbackRequest(req *feedbackRequest) error {
 	}
 	if !inRange(req.UsefulnessScore, 1, 5) {
 		return errors.New("usefulness_score must be between 1 and 5")
+	}
+	if len(req.TextFeedback) > maxTextFeedbackLength {
+		return fmt.Errorf("text_feedback exceeds max length (%d characters)", maxTextFeedbackLength)
 	}
 	return nil
 }
