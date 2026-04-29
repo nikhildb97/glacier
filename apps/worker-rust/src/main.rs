@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::{env, time::Duration};
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -13,6 +14,8 @@ struct AppState {
     redis: redis::Client,
     queue_name: String,
     poll_interval: Duration,
+    max_retries: i32,
+    mock_output_base_url: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -33,6 +36,8 @@ struct JobPayload {
 #[derive(Debug)]
 struct GenerationState {
     status: String,
+    retry_count: i32,
+    estimated_cost_cents: Option<i32>,
 }
 
 #[tokio::main]
@@ -55,6 +60,15 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(500);
+    let max_retries = env::var("WORKER_MAX_RETRIES")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(2)
+        .max(0);
+    let mock_output_base_url = env::var("MOCK_OUTPUT_BASE_URL")
+        .unwrap_or_else(|_| "https://example.com/mock".to_string())
+        .trim_end_matches('/')
+        .to_string();
 
     let db = PgPoolOptions::new()
         .max_connections(10)
@@ -86,9 +100,15 @@ async fn main() -> Result<()> {
         redis,
         queue_name,
         poll_interval: Duration::from_millis(poll_interval_ms),
+        max_retries,
+        mock_output_base_url,
     };
 
-    info!(queue = %state.queue_name, "worker-rust started");
+    info!(
+        queue = %state.queue_name,
+        max_retries = state.max_retries,
+        "worker-rust started"
+    );
     run_worker_loop(state).await
 }
 
@@ -157,15 +177,34 @@ async fn process_next_job(state: &AppState) -> Result<()> {
         .unwrap_or("mock")
         .to_string();
 
-    run_mock_provider(state, generation_id, &provider, &payload).await?;
+    let started = Instant::now();
+    let provider_result = run_mock_provider(state, generation_id, &provider, &payload).await;
+    let latency_ms = started.elapsed().as_millis() as i32;
+
+    match provider_result {
+        Ok(()) => {
+            mark_generation_succeeded(
+                state,
+                generation_id,
+                generation.estimated_cost_cents.unwrap_or(0),
+                latency_ms,
+            )
+            .await?;
+            info!(generation_id = %generation_id, latency_ms, "generation succeeded");
+        }
+        Err(err) => {
+            warn!(generation_id = %generation_id, error = %err, "provider execution failed");
+            handle_generation_failure(state, generation_id, &payload, &generation, &err.to_string()).await?;
+        }
+    }
 
     Ok(())
 }
 
 async fn fetch_generation(state: &AppState, generation_id: Uuid) -> Result<Option<GenerationState>> {
-    let row = sqlx::query_as::<_, (String, Option<Uuid>)>(
+    let row = sqlx::query_as::<_, (String, i32, Option<i32>)>(
         r#"
-        SELECT status, selected_model_id
+        SELECT status, retry_count, estimated_cost_cents
         FROM generations
         WHERE id = $1
         "#,
@@ -174,7 +213,11 @@ async fn fetch_generation(state: &AppState, generation_id: Uuid) -> Result<Optio
     .fetch_optional(&state.db)
     .await?;
 
-    Ok(row.map(|(status, _selected_model_id)| GenerationState { status }))
+    Ok(row.map(|(status, retry_count, estimated_cost_cents)| GenerationState {
+        status,
+        retry_count,
+        estimated_cost_cents,
+    }))
 }
 
 async fn mark_generation_running(state: &AppState, generation_id: Uuid) -> Result<()> {
@@ -203,6 +246,142 @@ async fn mark_generation_running(state: &AppState, generation_id: Uuid) -> Resul
 
     tx.commit().await?;
     info!(generation_id = %generation_id, "generation moved to running");
+    Ok(())
+}
+
+async fn mark_generation_succeeded(
+    state: &AppState,
+    generation_id: Uuid,
+    actual_cost_cents: i32,
+    latency_ms: i32,
+) -> Result<()> {
+    let output_url = format!("{}/{}.mp4", state.mock_output_base_url, generation_id);
+    let mut tx = state.db.begin().await?;
+
+    sqlx::query(
+        r#"
+        UPDATE generations
+        SET status = 'succeeded',
+            output_url = $2,
+            actual_cost_cents = $3,
+            latency_ms = $4,
+            completed_at = now(),
+            error_message = NULL
+        WHERE id = $1
+        "#,
+    )
+    .bind(generation_id)
+    .bind(output_url)
+    .bind(actual_cost_cents)
+    .bind(latency_ms)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO generation_status_events (generation_id, status, message)
+        VALUES ($1, 'succeeded', 'Mock provider produced output')
+        "#,
+    )
+    .bind(generation_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn handle_generation_failure(
+    state: &AppState,
+    generation_id: Uuid,
+    payload: &JobPayload,
+    generation: &GenerationState,
+    reason: &str,
+) -> Result<()> {
+    let next_retry = generation.retry_count + 1;
+    let should_retry = next_retry <= state.max_retries;
+
+    let mut tx = state.db.begin().await?;
+    if should_retry {
+        sqlx::query(
+            r#"
+            UPDATE generations
+            SET status = 'queued',
+                retry_count = $2,
+                error_message = $3
+            WHERE id = $1
+            "#,
+        )
+        .bind(generation_id)
+        .bind(next_retry)
+        .bind(reason)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO generation_status_events (generation_id, status, message)
+            VALUES ($1, 'queued', $2)
+            "#,
+        )
+        .bind(generation_id)
+        .bind(format!("Retry {} queued after failure: {}", next_retry, reason))
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE generations
+            SET status = 'failed',
+                retry_count = $2,
+                error_message = $3,
+                completed_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(generation_id)
+        .bind(next_retry)
+        .bind(reason)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO generation_status_events (generation_id, status, message)
+            VALUES ($1, 'failed', $2)
+            "#,
+        )
+        .bind(generation_id)
+        .bind(format!("Retries exhausted after {} attempts: {}", next_retry, reason))
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+
+    if should_retry {
+        requeue_job(state, payload).await?;
+        info!(generation_id = %generation_id, retry_count = next_retry, "requeued generation after failure");
+    } else {
+        warn!(generation_id = %generation_id, retry_count = next_retry, "generation marked failed after retries exhausted");
+    }
+
+    Ok(())
+}
+
+async fn requeue_job(state: &AppState, payload: &JobPayload) -> Result<()> {
+    let mut conn = state
+        .redis
+        .get_multiplexed_async_connection()
+        .await
+        .context("failed to open redis connection for requeue")?;
+
+    let data = serde_json::to_string(payload)?;
+    let _: i32 = conn
+        .rpush(&state.queue_name, data)
+        .await
+        .context("failed to requeue job")?;
+
     Ok(())
 }
 
@@ -245,6 +424,27 @@ async fn run_mock_provider(
     .await?;
 
     tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let should_fail = payload.prompt.to_lowercase().contains("fail");
+
+    if should_fail {
+        let error_message = "mock provider forced failure by prompt keyword";
+        sqlx::query(
+            r#"
+            UPDATE provider_requests
+            SET status = 'failed',
+                error_message = $2,
+                completed_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(provider_request_id)
+        .bind(error_message)
+        .execute(&state.db)
+        .await?;
+
+        anyhow::bail!(error_message);
+    }
 
     let response_payload = json!({
         "provider_job_id": provider_job_id,
