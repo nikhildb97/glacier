@@ -37,6 +37,13 @@ const (
 	maxTextFeedbackLength   = 4000
 )
 
+// Status-event messages that api-go writes directly. Worker-emitted messages
+// (running / succeeded / retry / failed) live in apps/worker-rust/src/main.rs;
+// keep these two sets distinct — they describe different transitions.
+const (
+	msgGenerationQueued = "Generation queued for processing"
+)
+
 type config struct {
 	apiPort       string
 	databaseURL   string
@@ -432,11 +439,14 @@ func (s *appState) getGeneration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tie-break on id so events written within the same microsecond have a
+	// stable order across responses. Without this, two events sharing a
+	// created_at can shuffle between requests.
 	eventsQuery := `
 		SELECT status, created_at
 		FROM generation_status_events
 		WHERE generation_id = $1
-		ORDER BY created_at ASC
+		ORDER BY created_at ASC, id ASC
 	`
 	rows, err := s.db.Query(ctx, eventsQuery, parsedGenerationID)
 	if err != nil {
@@ -805,8 +815,9 @@ func (s *appState) insertGeneration(
 
 	_, err = tx.Exec(
 		ctx,
-		`INSERT INTO generation_status_events (generation_id, status, message) VALUES ($1, 'queued', 'Generation queued for processing')`,
+		`INSERT INTO generation_status_events (generation_id, status, message) VALUES ($1, 'queued', $2)`,
 		generationID,
+		msgGenerationQueued,
 	)
 	if err != nil {
 		return "", err

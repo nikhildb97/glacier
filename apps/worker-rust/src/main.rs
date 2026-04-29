@@ -9,6 +9,14 @@ use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+/// Status-event messages emitted by the worker. Mirrored to api-go's
+/// const block (apps/api-go/cmd/api/main.go) — the "queued" message
+/// here describes a *retry* requeue and is intentionally distinct from
+/// api-go's `msgGenerationQueued` ("Generation queued for processing"),
+/// which describes the initial enqueue.
+const MSG_RUNNING_STARTED: &str = "Worker started provider execution";
+const MSG_PROVIDER_OUTPUT: &str = "Mock provider produced output";
+
 #[derive(Clone)]
 struct AppState {
     db: PgPool,
@@ -337,10 +345,11 @@ async fn mark_generation_running(state: &AppState, generation_id: Uuid) -> Resul
     sqlx::query(
         r#"
         INSERT INTO generation_status_events (generation_id, status, message)
-        VALUES ($1, 'running', 'Worker started provider execution')
+        VALUES ($1, 'running', $2)
         "#,
     )
     .bind(generation_id)
+    .bind(MSG_RUNNING_STARTED)
     .execute(&mut *tx)
     .await?;
 
@@ -389,10 +398,11 @@ async fn mark_generation_succeeded(
     sqlx::query(
         r#"
         INSERT INTO generation_status_events (generation_id, status, message)
-        VALUES ($1, 'succeeded', 'Mock provider produced output')
+        VALUES ($1, 'succeeded', $2)
         "#,
     )
     .bind(generation_id)
+    .bind(MSG_PROVIDER_OUTPUT)
     .execute(&mut *tx)
     .await?;
 
