@@ -1,118 +1,162 @@
 # AGENTS.md
 
-Guidance for AI coding agents working in this repository. Keep changes minimal, idiomatic, and consistent with the conventions below.
+Guidance for AI coding agents working in this repository. The current product focus is **Glacier AI - Phase 2 VC Demo UI**.
 
-## Project overview
+## Project focus
 
-**Glacier** is a video model routing and mock generation orchestration platform (Phase 1). A request flows through three services backed by Postgres + Redis:
+Glacier AI is a video model recommendation and intelligence layer. The Phase 2 demo should position Glacier as the decision engine for AI video infrastructure, not just a video generation app.
 
+Core message:
+
+```text
+Phase 1 proved we can generate through multiple video models.
+Phase 2 proves Glacier can choose the right model better than users can.
 ```
+
+Build for a polished investor-facing demo first. Production completeness is secondary.
+
+## Phase 2 UI rules
+
+- Prioritize frontend demo quality, clarity, and visual polish.
+- Use mock data first.
+- Do not call real AI model APIs.
+- Do not trigger video generation.
+- Do not add paid APIs or require paid API keys.
+- Do not add backend services unless absolutely necessary.
+- Keep the app deployable on Vercel.
+- Prefer static JSON, TypeScript mock modules, and client-side simulation.
+- Use the existing frontend framework and styling system when present.
+- Keep components reusable, typed, and clean.
+- Optimize for a convincing VC demo, not exhaustive production behavior.
+
+## Required demo pages
+
+The Phase 2 demo must include these primary pages:
+
+- Landing page
+- Ask Glacier
+- Model Intelligence
+- Model Battle
+- Leaderboard
+
+Supporting views or sections may include:
+
+- Cost-quality optimization
+- Latency-quality comparison
+- Model capability matrix
+- Feedback-based routing story
+- Simulation mode
+
+## Product concepts to represent
+
+Use the UI to make these concepts concrete:
+
+- Prompt classifier: infer intent, style, constraints, duration, aspect ratio, and budget sensitivity from a prompt.
+- Recommendation engine: show selected model, fallback model, confidence, weighted score, and decision reason.
+- Model capability matrix: compare strengths, supported formats, latency, reliability, cost, and best use cases.
+- Cost-quality optimization: show when Glacier avoids expensive models without sacrificing quality.
+- Latency-quality comparison: show tradeoffs between speed and output quality.
+- Feedback-based routing story: show how user feedback improves future routing decisions.
+- Simulation mode: let the demo run deterministic scenarios without external services.
+- No-cost model battle prediction: compare models side by side using mock predicted outcomes.
+
+## Frontend implementation guidance
+
+- Put the frontend in `apps/web/`.
+- If `apps/web/` already contains a framework, follow its routing, component, styling, and build conventions.
+- If no frontend has been scaffolded yet, prefer a Vercel-native stack such as Next.js with TypeScript and static/client-rendered mock data.
+- Keep mock data in a clear location such as `apps/web/src/lib/mock/` or the framework-equivalent.
+- Keep shared types near the mock data or in a small `types` module.
+- Build reusable UI primitives for metrics, model cards, recommendation explanations, charts, battles, and page shells.
+- Avoid coupling the demo UI to local Postgres, Redis, Go, or Rust services.
+- If adding charts, use a lightweight frontend charting library that works on Vercel and does not require paid services.
+- Make empty, loading, and selected states feel deliberate even when data is mocked.
+
+## Demo data rules
+
+- Mock data should be deterministic and believable.
+- Model names, quality scores, cost estimates, latency estimates, reliability, and recommendation reasons should tell a coherent story.
+- Data should support the VC narrative that Glacier makes better routing decisions than a user manually picking a familiar model.
+- Do not imply that mocked metrics are live production benchmarks unless the UI clearly labels them as simulated or demo data.
+- No secrets, tokens, provider credentials, or paid API keys should be required.
+
+## Validation
+
+For frontend work, validate at minimum:
+
+- The app runs locally.
+- The app builds successfully for Vercel.
+- No paid API keys are required.
+- The required demo pages are reachable.
+- Mock recommendation and model battle flows work without backend services.
+
+Use the package manager and scripts already present in `apps/web/`. If creating the frontend from scratch, add standard scripts such as `dev`, `build`, `lint`, and any framework-required config.
+
+## Existing backend context
+
+Phase 1 backend services still live in this repo:
+
+- `apps/api-go/` - Go 1.22 generation API using chi, pgx, and go-redis.
+- `apps/router-rust/` - Rust Axum model routing service using sqlx.
+- `apps/worker-rust/` - Rust Axum queue worker using sqlx and Redis.
+- `db/migrations/` - Postgres schema migrations.
+- `db/seeds/` - seed data for the Phase 1 backend.
+- `docs/contracts/` - API contracts for the router and generation APIs.
+
+The Phase 1 flow is:
+
+```text
 client -> api-go (:8080) -> router-rust (:8081) -> Postgres
-                       \-> Postgres
-                       \-> Redis (list: generation_jobs) -> worker-rust (:8082) -> Postgres
+                       \-> Redis -> worker-rust (:8082) -> Postgres
 ```
 
-Lifecycle: `queued -> running -> succeeded | failed`. Worker retries up to `WORKER_MAX_RETRIES`; mock provider forces a failure when the prompt contains `fail` (case-insensitive). **Outbox**: api-go writes a `generation_outbox` row with the Redis job JSON in the same transaction as the generation; if `RPUSH` fails, the generation stays `queued` and the worker’s outbox pump retries Redis. **Reaper**: the worker periodically fails `generations` stuck in `running` past `RUNNING_TIMEOUT_SECONDS` and stale `provider_requests` rows.
+Do not make backend changes for Phase 2 demo work unless the user explicitly asks or the frontend cannot meet the demo goal without them.
 
-## Repo layout
+## Backend conventions
 
-- `apps/api-go/` — Go 1.22 generation API (chi router, pgx, go-redis). Single file: `cmd/api/main.go` (~1100 lines).
-- `apps/router-rust/` — Rust (axum + sqlx) model selection service. Single file: `src/main.rs` (~600 lines).
-- `apps/worker-rust/` — Rust (axum + sqlx + redis) queue consumer. Single file: `src/main.rs` (~530 lines).
-- `db/migrations/001_init.sql` — full Postgres schema (users, projects, model_registry, routing_policies, generations, generation_status_events, generation_feedback, provider_requests, routing_decisions, credit_transactions).
-- `db/seeds/001_seed.sql` — demo user/project + model/policy rows.
-- `docs/contracts/` — JSON contracts for router and generation APIs (source of truth for endpoint shapes).
-- `Cargo.toml` — workspace at repo root with `apps/router-rust` and `apps/worker-rust`.
-- `docker-compose.yml` + `Makefile` — optional containerized stack (`make up`, `make migrate`, `make logs`, `make down`).
+When backend changes are required:
 
-## Setup
+- Keep `docs/contracts/*.md` in sync with public request/response fields.
+- Preserve snake_case JSON wire format.
+- Preserve UUID usage for IDs.
+- Preserve generation idempotency behavior.
+- Preserve valid status transitions and `generation_status_events`.
+- Use `gofmt` for Go changes.
+- Use `cargo fmt` for Rust changes.
+- Do not edit existing applied migrations in place; add a new numbered migration.
+- Do not commit real secrets; `.env` is gitignored and `.env.example` is tracked.
 
-Required local tooling: PostgreSQL 16+, Redis 7+, Go 1.22+, Rust toolchain.
+## Run commands
+
+Backend local commands:
 
 ```bash
-cp .env.example .env
-brew services start postgresql@16 redis
-psql -d postgres -c "CREATE ROLE glacier WITH LOGIN PASSWORD 'glacier';" || true
-psql -d postgres -c "CREATE DATABASE glacier OWNER glacier;" || true
-for f in db/migrations/*.sql; do
-  psql "postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable" -v ON_ERROR_STOP=1 -f "$f"
-done
-psql "postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable" -v ON_ERROR_STOP=1 -f db/seeds/001_seed.sql
+cd apps/router-rust && cargo run
+cd apps/api-go && go run ./cmd/api
+cd apps/worker-rust && cargo run
 ```
 
-Or via Docker: `make up && make migrate && make logs`.
-
-## Run / build / lint
-
-Run each service in its own terminal from repo root:
+Backend validation commands:
 
 ```bash
-cd apps/router-rust && cargo run        # :8081
-cd apps/api-go      && go run ./cmd/api  # :8080
-cd apps/worker-rust && cargo run         # :8082
+cd apps/api-go && go test ./...
+cargo test --workspace
 ```
 
-Build / format / lint conventions:
-
-- **Go**: `go build ./...`, `go vet ./...`, `gofmt -w .` (or `goimports`). Unit tests in `cmd/api/main_test.go` (`go test -race ./...`). Add new tests next to source as `*_test.go`.
-- **Rust**: `cargo build` (workspace) or `cargo build -p router-rust`. Use `cargo fmt` and `cargo clippy --all-targets` before committing. Unit tests live in `#[cfg(test)]` blocks in each crate’s `main.rs` (`cargo test --workspace`).
-- **SQL**: never edit `001_init.sql` in place after it has been applied — add a new numbered migration (`002_*.sql`) instead.
-
-## Health checks
+Frontend commands depend on the framework in `apps/web/`. Prefer:
 
 ```bash
-curl -s http://localhost:8081/health   # router
-curl -s http://localhost:8080/health   # api
-curl -s http://localhost:8082/health   # worker
+cd apps/web && npm run dev
+cd apps/web && npm run build
 ```
 
-## End-to-end smoke test
-
-```bash
-curl -s -X POST http://localhost:8080/v1/generations \
-  -H "Content-Type: application/json" \
-  -d '{"project_id":"22222222-2222-2222-2222-222222222222","prompt":"cinematic sneaker ad","intent":"product_ad","priority":"balanced","duration_seconds":5,"aspect_ratio":"9:16","budget_limit_cents":150,"idempotency_key":"demo-1"}'
-redis-cli LLEN generation_jobs
-curl -s "http://localhost:8080/v1/generations/status"
-```
-
-## Environment variables
-
-Defaults live in `.env.example`. Key ones:
-
-- `DATABASE_URL` (required by all three services)
-- `REDIS_ADDR` (api-go, worker-rust)
-- `ROUTER_URL`, `ROUTER_TIMEOUT_MS` (api-go -> router)
-- `API_PORT=8080`, `ROUTER_PORT=8081`, `WORKER_PORT=8082`
-- `GENERATION_QUEUE_NAME=generation_jobs`
-- `WORKER_MAX_RETRIES=2`, `WORKER_POLL_INTERVAL_MS=500`, `MOCK_OUTPUT_BASE_URL`
-- `RELIABILITY_FLOOR=0.75` (router gating)
-- `DEMO_USER_ID` (api-go fallback when no auth is present)
-
-## Conventions
-
-- **API contracts**: keep `docs/contracts/*.md` in sync with handler request/response structs. If you change a public field, update the contract doc in the same change.
-- **JSON casing**: snake_case on the wire (matches existing structs and SQL columns).
-- **IDs**: UUIDs everywhere. Generated by Postgres (`gen_random_uuid()`), parsed/validated at the edge.
-- **Idempotency**: `POST /v1/generations` uses `(user_id, idempotency_key)` unique index; reusing a key returns the original generation, never a duplicate. Preserve this behavior.
-- **Status transitions**: only emit valid transitions and always insert into `generation_status_events`. Do not bypass the events log when changing `generations.status`.
-- **Error handling**:
-  - Go: return `{"error":"..."}` JSON with appropriate status; use `slog` for structured logs.
-  - Rust: return `(StatusCode, Json<...>)` from handlers; use `tracing` macros (`info!`, `warn!`, `error!`).
-- **DB access**: api-go uses `pgxpool` with explicit transactions for multi-row writes. Rust services use `sqlx` with compile-time-unchecked queries (`sqlx::query`/`query_as`); do not introduce `sqlx::query!` macros without also setting up offline metadata.
-- **Schema constraints**: respect existing CHECKs (score ranges 1-5, weight sum == 1.0, non-negative costs/latencies, reliability 0-1). Add CHECKs for new numeric fields rather than validating only in app code.
-- **Mock provider**: the `fail` keyword behavior in `worker-rust` is intentional test scaffolding — keep it unless explicitly removing.
-
-## Adding things
-
-- **New endpoint**: add handler in the relevant service, register in the router setup, update the matching `docs/contracts/*.md`.
-- **New model field**: write a new `db/migrations/00N_*.sql`, update seed if needed, then update structs in api-go (`createGenerationRequest`/response types), router-rust (`ModelRecord`, scoring), and worker-rust if it's read at execution time.
-- **New status**: add to allowed status set in code, ensure it's recorded in `generation_status_events`, update list/summary queries that filter by status.
+Adjust for the package manager already used by the frontend if different.
 
 ## Things to avoid
 
-- Do not edit existing migrations after they're applied — write a new one.
-- Do not commit real secrets; `.env` is gitignored, only `.env.example` is tracked.
-- Do not break the `(user_id, idempotency_key)` uniqueness or remove the events log writes.
-- Do not change wire format casing (snake_case) without updating contracts and all three services.
-- Do not add Docker / build steps that diverge from `docker-compose.yml` and `Makefile` without updating both.
+- Do not turn the VC demo into a production backend project.
+- Do not introduce real video generation calls.
+- Do not introduce paid services or paid model-provider dependencies.
+- Do not require Postgres, Redis, or local backend processes for the default demo path.
+- Do not make unrelated backend refactors while building the UI.
+- Do not present mock data as live provider data.
