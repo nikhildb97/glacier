@@ -12,6 +12,7 @@ apps/api-go/tmp/
 # Node
 node_modules/
 .next/
+*.tsbuildinfo
 
 # Misc
 coverage/
