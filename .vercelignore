@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+target
+node_modules
+.next
+coverage
+apps/web/node_modules
+apps/web/.next
+apps/web/.vercel
+apps/web/tsconfig.tsbuildinfo

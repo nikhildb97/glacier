@@ -2,22 +2,25 @@ import Link from "next/link";
 import { DemoShell } from "@/components/demo-shell";
 import { SimulationModeBanner } from "@/components/simulation-mode-banner";
 import { VCDemoNote } from "@/components/vc-demo-mode";
+import { ArchitectureSection } from "@/components/architecture-section";
+import { FeedbackLoopSection } from "@/components/feedback-loop-section";
+import { WaitlistSection } from "@/components/waitlist-section";
 
 export default function LandingPage() {
   const flowSteps = [
-    "User prompt",
-    "Prompt classification",
-    "Model scoring",
-    "Best model recommendation",
-    "Cost/latency/quality tradeoff",
-    "Feedback improves routing",
+    "User enters a video prompt",
+    "Glacier classifies intent & use case",
+    "All models scored in real time",
+    "Best model recommended with reason",
+    "Cost, latency & quality tradeoffs shown",
+    "Feedback improves future routing",
   ];
   const metrics = [
-    { label: "Routing success", value: "78%" },
-    { label: "Average cost saved", value: "41%" },
-    { label: "Average latency saved", value: "35%" },
-    { label: "Models tracked", value: "6" },
-    { label: "Generation cost in simulation mode", value: "$0" },
+    { label: "Requests routed", value: "12,482" },
+    { label: "Average cost saved", value: "38%" },
+    { label: "Average latency reduced", value: "24%" },
+    { label: "Recommendation accuracy", value: "91%" },
+    { label: "Generation cost", value: "$0" },
   ];
   const intelligenceLayer = [
     "Prompt classifier",
@@ -33,23 +36,23 @@ export default function LandingPage() {
     <DemoShell activePath="/">
       <section className="hero-scene">
         <div className="hero-copy">
-          <p className="eyebrow">Phase 2 VC Demo</p>
-          <h1>Glacier AI is the decision engine for AI video models.</h1>
+          <p className="eyebrow">Routing Intelligence Demo</p>
+          <h1>The intelligent routing layer for AI video generation.</h1>
           <p className="hero-lede">
-            Give Glacier a video prompt. It predicts the best model based on quality, cost,
-            latency, reliability, and use case fit before spending money on generation.
+            Glacier compares leading video generation models and routes every request to the best
+            one based on quality, cost, latency, use case, and user feedback — automatically.
           </p>
           <div className="hero-actions">
             <Link className="button primary" href="/ask-glacier">
-              Ask Glacier
+              Try model recommendation
             </Link>
             <Link className="button secondary" href="/model-intelligence">
-              View Model Intelligence
+              View routing dashboard
             </Link>
           </div>
         </div>
 
-        <div className="decision-map" aria-label="Glacier routing decision map">
+        <div className="decision-map" aria-label="Glacier routing decision flow">
           <div className="flow-lane">
             {flowSteps.map((step, index) => (
               <div className="flow-step" key={step}>
@@ -61,7 +64,7 @@ export default function LandingPage() {
         </div>
       </section>
 
-      <section className="metric-band landing-metrics" aria-label="Glacier demo metrics">
+      <section className="metric-band landing-metrics" aria-label="Glacier routing metrics">
         {metrics.map((metric) => (
           <div className="metric-tile" key={metric.label}>
             <span>{metric.label}</span>
@@ -86,14 +89,14 @@ export default function LandingPage() {
             <h3>Model choice is getting complex</h3>
             <p>
               Teams now choose across fast, premium, open, cinematic, animation, and product-focused
-              models. The best answer changes with every prompt.
+              models. The best answer changes with every prompt and budget constraint.
             </p>
           </article>
           <article>
             <h3>Different use cases need different models</h3>
             <p>
-              A model that wins for cinematic b-roll may waste budget on social variants or fail on
-              stylized animation. Glacier makes those tradeoffs visible.
+              A model that wins for cinematic b-roll may waste budget on social content or fail on
+              stylized animation. Glacier makes those tradeoffs visible before spend happens.
             </p>
           </article>
           <article>
@@ -106,8 +109,8 @@ export default function LandingPage() {
           <article>
             <h3>Simulation mode avoids paid experiments</h3>
             <p>
-              Users can compare models, inspect tradeoffs, and run predicted battles without paying
-              for generations during evaluation.
+              Compare models, inspect tradeoffs, and run predicted battles without paying for
+              generations during evaluation — zero generation cost in demo mode.
             </p>
           </article>
         </div>
@@ -115,7 +118,7 @@ export default function LandingPage() {
 
       <section className="landing-section intelligence-layer">
         <div className="section-heading">
-          <p className="eyebrow">Phase 2: Glacier Intelligence Layer</p>
+          <p className="eyebrow">Intelligence Layer</p>
           <h2>From model access to model judgment.</h2>
         </div>
         <div className="intelligence-grid">
@@ -128,6 +131,12 @@ export default function LandingPage() {
         </div>
       </section>
 
+      <ArchitectureSection />
+
+      <FeedbackLoopSection />
+
+      <WaitlistSection />
+
       <section className="landing-close">
         <p className="eyebrow">VC close</p>
         <h2>Today Glacier recommends the best model.</h2>
@@ -135,7 +144,7 @@ export default function LandingPage() {
           Tomorrow Glacier becomes the routing API every video product uses before calling a model.
         </p>
         <Link className="button primary" href="/ask-glacier">
-          Run the demo flow
+          Run the demo flow →
         </Link>
       </section>
     </DemoShell>
