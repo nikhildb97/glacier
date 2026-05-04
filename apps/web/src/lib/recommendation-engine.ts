@@ -166,12 +166,12 @@ const weightsByMode: Record<OptimizationMode, ScoreWeights> = {
 };
 
 const feedbackByModelId: Record<string, number> = {
-  "glacier-product-pro": 92,
-  "glacier-premium-cinematic": 90,
-  "glacier-fast-social": 88,
-  "glacier-animation-style": 89,
-  "glacier-budget-open": 78,
-  "glacier-balanced-default": 91,
+  "runway-gen3": 92,
+  "kling-2": 90,
+  "pika-2": 88,
+  "luma-dream": 89,
+  "stable-video": 78,
+  "hailuo-ai": 91,
 };
 
 export function classifyPrompt(prompt: string, selectedUseCase: SelectedUseCase): PromptProfile {

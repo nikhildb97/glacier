@@ -4,17 +4,18 @@ import { VCDemoModeToggle } from "./vc-demo-mode";
 const navItems = [
   { href: "/", label: "Glacier AI" },
   { href: "/ask-glacier", label: "Ask Glacier" },
-  { href: "/model-intelligence", label: "Model Intelligence" },
+  { href: "/model-intelligence", label: "Intelligence" },
   { href: "/leaderboard", label: "Leaderboard" },
   { href: "/model-battle", label: "Model Battle" },
+  { href: "/#waitlist", label: "Waitlist" },
 ];
 
 const demoFlow = [
-  { href: "/", label: "1. Landing page" },
-  { href: "/ask-glacier", label: "2. Ask Glacier" },
-  { href: "/ask-glacier", label: "3. Candidate comparison" },
-  { href: "/model-intelligence", label: "4. Model Intelligence" },
-  { href: "/model-battle", label: "5. Model Battle" },
+  { href: "/", label: "1. Landing" },
+  { href: "/ask-glacier", label: "2. Recommendation" },
+  { href: "/model-intelligence", label: "3. Intelligence" },
+  { href: "/model-battle", label: "4. Model Battle" },
+  { href: "/#waitlist", label: "5. Pilot CTA" },
 ];
 
 export function DemoShell({

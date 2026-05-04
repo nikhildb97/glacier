@@ -793,6 +793,9 @@ func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) 
 
 		resp, retryable, err := s.attemptRouterCall(ctx, body)
 		if err == nil {
+			if strings.TrimSpace(resp.PolicyUsed) == "" {
+				resp.PolicyUsed = req.Priority
+			}
 			if s.routerBreaker != nil {
 				s.routerBreaker.record(true)
 			}
@@ -868,9 +871,6 @@ func (s *appState) attemptRouterCall(ctx context.Context, body []byte) (routerRe
 		if _, err := uuid.Parse(*routeResp.FallbackModelID); err != nil {
 			return routerResponse{}, false, &apiError{StatusCode: http.StatusBadGateway, Message: "router returned invalid fallback_model_id"}
 		}
-	}
-	if strings.TrimSpace(routeResp.PolicyUsed) == "" {
-		routeResp.PolicyUsed = req.Priority
 	}
 	return routeResp, false, nil
 }

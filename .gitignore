@@ -4,6 +4,7 @@
 # Go
 apps/api-go/bin/
 apps/api-go/tmp/
+apps/api-go/api
 
 # Rust
 /target/
@@ -15,4 +16,6 @@ node_modules/
 *.tsbuildinfo
 
 # Misc
+.cache/
 coverage/
+.vercel

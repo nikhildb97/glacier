@@ -116,12 +116,15 @@ psql -d postgres -c "CREATE ROLE glacier WITH LOGIN PASSWORD 'glacier';" || true
 psql -d postgres -c "CREATE DATABASE glacier OWNER glacier;" || true
 ```
 
-Apply migration and seed:
+Apply all migrations and seed data:
 
 ```bash
-psql "postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable" -f db/migrations/001_init.sql
-psql "postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable" -f db/seeds/001_seed.sql
+make migrate-local
 ```
+
+This is required because the current API/router/worker use schema added after
+`001_init.sql`, including `generation_outbox`, `routing_decisions.policy_used`,
+and model baseline columns.
 
 ## Setup with Docker (optional)
 

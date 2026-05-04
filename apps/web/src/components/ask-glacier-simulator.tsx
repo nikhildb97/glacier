@@ -251,7 +251,7 @@ export function AskGlacierSimulator() {
         <p className="eyebrow">Simulated decision</p>
         <div className="result-hero">
           <span>Recommended model</span>
-          <h2>{result.recommendedModel.id}</h2>
+          <h2>{result.recommendedModel.name}</h2>
           <strong>{result.confidence}% confidence</strong>
         </div>
 
@@ -269,8 +269,8 @@ export function AskGlacierSimulator() {
             label="Expected quality"
             value={`${result.scoringBreakdown[result.recommendedModel.id].predictedQuality}/100`}
           />
-          <ResultMetric label="Fallback model" value={result.fallbackModel.id} />
-          <ResultMetric label="Avoid model" value={result.avoidModel.id} />
+          <ResultMetric label="Fallback model" value={result.fallbackModel.name} />
+          <ResultMetric label="Avoid model" value={result.avoidModel.name} />
         </div>
 
         <div className="explanation-card">
@@ -283,7 +283,7 @@ export function AskGlacierSimulator() {
           </ul>
           {result.explanation.costRisk ? <p>{result.explanation.costRisk}</p> : null}
           <p>
-            Avoid: <strong>{result.avoidModel.id}</strong> because{" "}
+            Avoid: <strong>{result.avoidModel.name}</strong> because{" "}
             {result.explanation.avoidReason}
           </p>
         </div>
@@ -325,7 +325,7 @@ export function AskGlacierSimulator() {
               </strong>
               <div data-label="Model" role="cell">
                 <strong>{candidate.model.name}</strong>
-                <span>{candidate.model.id}</span>
+                <span>{candidate.model.provider}</span>
               </div>
               <span data-label="Best for" role="cell">
                 {candidate.model.bestFor}
