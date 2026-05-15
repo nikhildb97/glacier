@@ -4,11 +4,44 @@ import { useState } from "react";
 import { type SupportedAspectRatio } from "@/lib/mock-data";
 import {
   getUseCaseLabel,
-  recommendModel,
+  recommendModelAdaptive,
+  type AdaptiveRecommendationResult,
   type OptimizationMode,
-  type RecommendationResult,
   type SelectedUseCase,
 } from "@/lib/recommendation-engine";
+
+// ── Feedback types ────────────────────────────────────────────────────────────
+
+type IssueChip =
+  | "too_slow"
+  | "too_expensive"
+  | "bad_motion"
+  | "visual_artifacts"
+  | "wrong_style"
+  | "character_inconsistency"
+  | "poor_prompt_following";
+
+type FeedbackState = {
+  thumb: "up" | "down" | null;
+  rlhfScore: number;
+  comment: string;
+  issues: IssueChip[];
+  submitted: boolean;
+};
+
+const ISSUE_CHIPS: Array<{ id: IssueChip; label: string }> = [
+  { id: "too_slow", label: "Too slow" },
+  { id: "too_expensive", label: "Too expensive" },
+  { id: "bad_motion", label: "Bad motion" },
+  { id: "visual_artifacts", label: "Visual artifacts" },
+  { id: "wrong_style", label: "Wrong style" },
+  { id: "character_inconsistency", label: "Character inconsistency" },
+  { id: "poor_prompt_following", label: "Poor prompt following" },
+];
+
+function defaultFeedback(): FeedbackState {
+  return { thumb: null, rlhfScore: 7, comment: "", issues: [], submitted: false };
+}
 
 type DurationOption = 5 | 10 | 15;
 type SamplePrompt = {
@@ -118,8 +151,8 @@ export function AskGlacierSimulator() {
   const [budget, setBudget] = useState(250);
   const [duration, setDuration] = useState<DurationOption>(10);
   const [aspectRatio, setAspectRatio] = useState<SupportedAspectRatio>("9:16");
-  const [result, setResult] = useState<RecommendationResult>(() =>
-    recommendModel({
+  const [result, setResult] = useState<AdaptiveRecommendationResult>(() =>
+    recommendModelAdaptive({
       prompt: defaultPrompt,
       selectedUseCase: "auto",
       optimizationMode: "balanced",
@@ -128,10 +161,11 @@ export function AskGlacierSimulator() {
       aspectRatio: "9:16",
     }),
   );
+  const [feedback, setFeedback] = useState<FeedbackState>(defaultFeedback);
 
   const runSimulation = () => {
     setResult(
-      recommendModel({
+      recommendModelAdaptive({
         prompt,
         selectedUseCase: useCase,
         optimizationMode: mode,
@@ -140,7 +174,9 @@ export function AskGlacierSimulator() {
         aspectRatio,
       }),
     );
+    setFeedback(defaultFeedback());
   };
+
   const applySamplePrompt = (sample: SamplePrompt) => {
     setPrompt(sample.prompt);
     setUseCase(sample.useCase);
@@ -149,7 +185,7 @@ export function AskGlacierSimulator() {
     setDuration(sample.duration);
     setAspectRatio(sample.aspectRatio);
     setResult(
-      recommendModel({
+      recommendModelAdaptive({
         prompt: sample.prompt,
         selectedUseCase: sample.useCase,
         optimizationMode: sample.mode,
@@ -158,7 +194,18 @@ export function AskGlacierSimulator() {
         aspectRatio: sample.aspectRatio,
       }),
     );
+    setFeedback(defaultFeedback());
   };
+
+  const updateFeedback = (patch: Partial<Omit<FeedbackState, "submitted">>) =>
+    setFeedback((prev) => ({ ...prev, ...patch }));
+
+  const submitFeedback = () =>
+    setFeedback((prev) => ({ ...prev, submitted: true }));
+
+  const reviseFeedback = () =>
+    setFeedback((prev) => ({ ...prev, submitted: false }));
+
   const recommendedScore = result.scoringBreakdown[result.recommendedModel.id];
   const breakdownItems = [
     { label: "Use-case fit", value: recommendedScore.useCaseFit },
@@ -252,40 +299,99 @@ export function AskGlacierSimulator() {
         <div className="result-hero">
           <span>Recommended model</span>
           <h2>{result.recommendedModel.name}</h2>
-          <strong>{result.confidence}% confidence</strong>
+          <div className="result-hero-footer">
+            <strong>{result.confidence}% confidence</strong>
+            <span className="result-provider">{result.recommendedModel.provider}</span>
+            {result.exploration && (
+              <span className="exploration-badge">Exploration</span>
+            )}
+            <span className="route-class-badge">{result.policyType.replace("_", " ").toUpperCase()}</span>
+          </div>
         </div>
 
         <div className="result-metrics">
+          <ResultMetric label="Provider" value={result.recommendedModel.provider} />
           <ResultMetric label="Detected use case" value={getUseCaseLabel(result.profile.useCase)} />
           <ResultMetric
-            label="Estimated cost"
-            value={`$${(result.recommendedModel.costPerGenerationCents / 100).toFixed(2)}`}
+            label="Predicted reward"
+            value={`${(result.predictedReward * 100).toFixed(1)}%`}
           />
           <ResultMetric
-            label="Estimated latency"
-            value={`${result.recommendedModel.estimatedLatencySeconds}s`}
+            label="Uncertainty"
+            value={`${(result.uncertainty * 100).toFixed(1)}%`}
+          />
+          <ResultMetric label="Bandit score" value={result.finalBanditScore.toFixed(3)} />
+          <ResultMetric
+            label="Drift score"
+            value={`${(result.driftScore * 100).toFixed(1)}%`}
           />
           <ResultMetric
-            label="Expected quality"
-            value={`${result.scoringBreakdown[result.recommendedModel.id].predictedQuality}/100`}
+            label="Est. cost"
+            value={`$${result.recommendedModel.avgCostUsd.toFixed(2)}`}
           />
-          <ResultMetric label="Fallback model" value={result.fallbackModel.name} />
-          <ResultMetric label="Avoid model" value={result.avoidModel.name} />
+          <ResultMetric
+            label="Est. latency"
+            value={`${(result.recommendedModel.p95LatencyMs / 1000).toFixed(0)}s p95`}
+          />
         </div>
 
-        <div className="explanation-card">
-          <h3>Why Glacier chose this route</h3>
-          <p className="explanation-summary">{result.explanation.summary}</p>
-          <ul>
-            {result.explanation.reasons.map((reason) => (
-              <li key={reason}>{reason}</li>
-            ))}
-          </ul>
-          {result.explanation.costRisk ? <p>{result.explanation.costRisk}</p> : null}
-          <p>
-            Avoid: <strong>{result.avoidModel.name}</strong> because{" "}
-            {result.explanation.avoidReason}
-          </p>
+        <div className="explanation-card operator-explanation">
+          <div className="operator-explanation-header">
+            <h3>Operator explanation</h3>
+            <span className={`confidence-badge confidence-${result.operatorExplanation.confidence}`}>
+              {result.operatorExplanation.confidence} confidence
+            </span>
+          </div>
+          <p className="explanation-summary">{result.operatorExplanation.summary}</p>
+          <p>{result.operatorExplanation.whyThisModel}</p>
+          <p>{result.operatorExplanation.whyNotRunnerUp}</p>
+          <div className="operator-lists">
+            <div>
+              <p className="eyebrow">Key metrics</p>
+              <ul>
+                {result.operatorExplanation.mainMetrics.map((m) => (
+                  <li key={m}>{m}</li>
+                ))}
+              </ul>
+            </div>
+            <div>
+              <p className="eyebrow">Tradeoffs</p>
+              <ul>
+                {result.operatorExplanation.tradeoffs.map((t) => (
+                  <li key={t}>{t}</li>
+                ))}
+              </ul>
+            </div>
+            <div>
+              <p className="eyebrow">Risks</p>
+              <ul>
+                {result.operatorExplanation.risks.map((r) => (
+                  <li key={r}>{r}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div className="runner-up-panel">
+          <p className="eyebrow">Runner-up</p>
+          <div className="runner-up-row">
+            <div>
+              <strong>{result.runnerUp.name}</strong>
+              <span>{result.runnerUp.provider}</span>
+            </div>
+            <div className="runner-up-scores">
+              {(() => {
+                const ru = result.candidateScores.find((c) => c.modelId === result.runnerUp.id);
+                return (
+                  <>
+                    <span>Reward {((ru?.predictedReward ?? 0) * 100).toFixed(1)}%</span>
+                    <span>UCB {ru?.finalBanditScore.toFixed(3) ?? "—"}</span>
+                  </>
+                );
+              })()}
+            </div>
+          </div>
         </div>
 
         <div className="scoring-breakdown-panel">
@@ -299,6 +405,14 @@ export function AskGlacierSimulator() {
             ))}
           </div>
         </div>
+
+        <FeedbackPanel
+          modelName={result.recommendedModel.name}
+          feedback={feedback}
+          onChange={updateFeedback}
+          onSubmit={submitFeedback}
+          onRevise={reviseFeedback}
+        />
       </aside>
 
       <section className="candidate-comparison-panel">
@@ -316,32 +430,51 @@ export function AskGlacierSimulator() {
             <span role="columnheader">Cost</span>
             <span role="columnheader">Latency</span>
             <span role="columnheader">Reliability</span>
+            <span role="columnheader">Reward</span>
+            <span role="columnheader">Uncertainty</span>
+            <span role="columnheader">UCB score</span>
             <span role="columnheader">Why it ranked here</span>
           </div>
-          {result.candidates.map((candidate, index) => (
-            <div className="candidate-comparison-row" role="row" key={candidate.model.id}>
-              <strong data-label="Rank" role="cell">
-                #{index + 1}
-              </strong>
-              <div data-label="Model" role="cell">
-                <strong>{candidate.model.name}</strong>
-                <span>{candidate.model.provider}</span>
+          {result.candidates.map((candidate, index) => {
+            const adaptive = result.candidateScores.find(
+              (c) => c.modelId === candidate.model.id,
+            );
+            return (
+              <div className="candidate-comparison-row" role="row" key={candidate.model.id}>
+                <strong data-label="Rank" role="cell">
+                  #{index + 1}
+                </strong>
+                <div data-label="Model" role="cell">
+                  <strong>{candidate.model.name}</strong>
+                  <span>{candidate.model.provider}</span>
+                </div>
+                <span data-label="Best for" role="cell">
+                  {candidate.model.bestFor}
+                </span>
+                <ScoreCell label="Final score" value={candidate.score.finalScore} />
+                <ScoreCell label="Quality" value={candidate.score.predictedQuality} />
+                <ScoreCell label="Cost" value={candidate.score.costEfficiency} />
+                <span data-label="Latency" role="cell">
+                  {candidate.model.estimatedLatencySeconds}s
+                </span>
+                <ScoreCell label="Reliability" value={candidate.score.reliabilityScore} />
+                <ScoreCell
+                  label="Reward"
+                  value={Math.round((adaptive?.predictedReward ?? 0) * 100)}
+                />
+                <ScoreCell
+                  label="Uncertainty"
+                  value={Math.round((adaptive?.uncertainty ?? 0) * 100)}
+                />
+                <span data-label="UCB score" role="cell">
+                  {adaptive?.finalBanditScore.toFixed(3) ?? "—"}
+                </span>
+                <span data-label="Why it ranked here" role="cell">
+                  {getRankReason(candidate, index)}
+                </span>
               </div>
-              <span data-label="Best for" role="cell">
-                {candidate.model.bestFor}
-              </span>
-              <ScoreCell label="Final score" value={candidate.score.finalScore} />
-              <ScoreCell label="Quality" value={candidate.score.predictedQuality} />
-              <ScoreCell label="Cost" value={candidate.score.costEfficiency} />
-              <span data-label="Latency" role="cell">
-                {candidate.model.estimatedLatencySeconds}s
-              </span>
-              <ScoreCell label="Reliability" value={candidate.score.reliabilityScore} />
-              <span data-label="Why it ranked here" role="cell">
-                {getRankReason(candidate, index)}
-              </span>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
     </section>
@@ -367,7 +500,7 @@ function ScoreCell({ label, value }: { label: string; value: number }) {
   );
 }
 
-function getRankReason(candidate: RecommendationResult["candidates"][number], index: number) {
+function getRankReason(candidate: AdaptiveRecommendationResult["candidates"][number], index: number) {
   if (index === 0) {
     return "Best total score across fit, quality, reliability, cost, and latency.";
   }
@@ -426,5 +559,157 @@ function ResultMetric({ label, value }: { label: string; value: string }) {
       <span>{label}</span>
       <strong>{value}</strong>
     </div>
+  );
+}
+
+// ── Feedback panel ────────────────────────────────────────────────────────────
+
+function FeedbackPanel({
+  modelName,
+  feedback,
+  onChange,
+  onSubmit,
+  onRevise,
+}: {
+  modelName: string;
+  feedback: FeedbackState;
+  onChange: (patch: Partial<Omit<FeedbackState, "submitted">>) => void;
+  onSubmit: () => void;
+  onRevise: () => void;
+}) {
+  const toggleIssue = (id: IssueChip) =>
+    onChange({
+      issues: feedback.issues.includes(id)
+        ? feedback.issues.filter((i) => i !== id)
+        : [...feedback.issues, id],
+    });
+
+  if (feedback.submitted) {
+    const thumbLabel =
+      feedback.thumb === "up" ? "Positive" : feedback.thumb === "down" ? "Negative" : "No vote";
+    const issueCount = feedback.issues.length;
+    return (
+      <div className="feedback-panel">
+        <div className="feedback-captured">
+          <span className="feedback-captured-check">&#10003;</span>
+          <div className="feedback-captured-body">
+            <strong>Feedback captured</strong>
+            <p>
+              {thumbLabel} &middot; Score {feedback.rlhfScore}/10
+              {issueCount > 0 && ` · ${issueCount} issue${issueCount > 1 ? "s" : ""} flagged`}
+            </p>
+          </div>
+          <button className="feedback-revise-btn" onClick={onRevise} type="button">
+            Revise
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const canSubmit =
+    feedback.thumb !== null || feedback.issues.length > 0 || feedback.comment.trim().length > 0;
+
+  return (
+    <div className="feedback-panel">
+      <div className="feedback-panel-header">
+        <h3>Rate this route</h3>
+        <span className="feedback-model-tag">{modelName}</span>
+      </div>
+
+      <div className="thumb-buttons">
+        <button
+          aria-pressed={feedback.thumb === "up"}
+          className={`thumb-btn up${feedback.thumb === "up" ? " active" : ""}`}
+          onClick={() => onChange({ thumb: feedback.thumb === "up" ? null : "up" })}
+          type="button"
+        >
+          <ThumbUpIcon />
+          Good route
+        </button>
+        <button
+          aria-pressed={feedback.thumb === "down"}
+          className={`thumb-btn down${feedback.thumb === "down" ? " active" : ""}`}
+          onClick={() => onChange({ thumb: feedback.thumb === "down" ? null : "down" })}
+          type="button"
+        >
+          <ThumbDownIcon />
+          Bad route
+        </button>
+      </div>
+
+      <div className="feedback-slider-section">
+        <div className="feedback-slider-header">
+          <span>Quality score</span>
+          <strong className="rlhf-value">
+            {feedback.rlhfScore}<span>/10</span>
+          </strong>
+        </div>
+        <input
+          className="rlhf-slider"
+          max={10}
+          min={1}
+          onChange={(e) => onChange({ rlhfScore: Number(e.target.value) })}
+          step={1}
+          type="range"
+          value={feedback.rlhfScore}
+        />
+      </div>
+
+      <div className="feedback-chips-section">
+        <span className="feedback-chips-label">Flag issues</span>
+        <div className="issue-chips">
+          {ISSUE_CHIPS.map(({ id, label }) => (
+            <button
+              aria-pressed={feedback.issues.includes(id)}
+              className={`issue-chip${feedback.issues.includes(id) ? " active" : ""}`}
+              key={id}
+              onClick={() => toggleIssue(id)}
+              type="button"
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="feedback-comment-section">
+        <span className="feedback-chips-label">Comment</span>
+        <textarea
+          className="feedback-comment"
+          onChange={(e) => onChange({ comment: e.target.value })}
+          placeholder="Describe what went wrong or what worked well…"
+          rows={3}
+          value={feedback.comment}
+        />
+      </div>
+
+      <button
+        className="button primary feedback-submit-btn"
+        disabled={!canSubmit}
+        onClick={onSubmit}
+        type="button"
+      >
+        Submit feedback
+      </button>
+    </div>
+  );
+}
+
+function ThumbUpIcon() {
+  return (
+    <svg aria-hidden="true" fill="currentColor" height="16" viewBox="0 0 24 24" width="16">
+      <path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14z" />
+      <path d="M7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3" />
+    </svg>
+  );
+}
+
+function ThumbDownIcon() {
+  return (
+    <svg aria-hidden="true" fill="currentColor" height="16" viewBox="0 0 24 24" width="16">
+      <path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H10z" />
+      <path d="M17 2h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17" />
+    </svg>
   );
 }

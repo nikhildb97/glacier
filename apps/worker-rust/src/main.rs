@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
+use chrono;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -399,6 +400,29 @@ fn load_first_available_env_files(paths: &[&str]) {
     }
 }
 
+async fn update_routing_event_telemetry(db: &PgPool, generation_id: Uuid, patch: serde_json::Value) {
+    let result = sqlx::query(
+        r#"
+        UPDATE routing_events
+        SET telemetry = telemetry || $1::jsonb,
+            updated_at = now()
+        WHERE generation_id = $2
+        "#,
+    )
+    .bind(patch)
+    .bind(generation_id)
+    .execute(db)
+    .await;
+
+    if let Err(err) = result {
+        warn!(
+            generation_id = %generation_id,
+            error = %err,
+            "routing_events telemetry update failed; continuing"
+        );
+    }
+}
+
 /// Pure helpers extracted from inline logic to make worker behavior unit-testable.
 ///
 /// `derive_provider` extracts the provider name from a model slug.
@@ -542,6 +566,17 @@ async fn process_next_job(state: &AppState) -> Result<()> {
             // the UPDATE; nothing more to do for this iteration.
             return Ok(());
         }
+        let now_str = chrono::Utc::now().to_rfc3339();
+        update_routing_event_telemetry(
+            &state.db,
+            generation_id,
+            serde_json::json!({
+                "worker_started_at": now_str,
+                "provider_attempted_at": now_str,
+                "retry_count": generation.retry_count,
+            }),
+        )
+        .await;
     }
 
     let provider = derive_provider(&payload.selected_model).to_string();
@@ -747,6 +782,21 @@ async fn persist_mock_success(
     .await?;
 
     tx.commit().await?;
+
+    let now_str = chrono::Utc::now().to_rfc3339();
+    update_routing_event_telemetry(
+        &state.db,
+        generation_id,
+        serde_json::json!({
+            "completed_at": now_str,
+            "final_status": "succeeded",
+            "provider_error": false,
+            "latency_ms": latency_ms,
+            "result_reference": output_url,
+        }),
+    )
+    .await;
+
     Ok(())
 }
 
@@ -875,6 +925,25 @@ async fn persist_mock_failure(
     }
 
     tx.commit().await?;
+
+    {
+        let now_str = chrono::Utc::now().to_rfc3339();
+        let patch = if should_retry {
+            serde_json::json!({
+                "final_status": "retrying",
+                "provider_error": true,
+                "retry_count": next_retry,
+            })
+        } else {
+            serde_json::json!({
+                "final_status": "failed",
+                "provider_error": true,
+                "retry_count": next_retry,
+                "completed_at": now_str,
+            })
+        };
+        update_routing_event_telemetry(&state.db, generation_id, patch).await;
+    }
 
     if should_retry {
         requeue_job(state, job_payload).await?;

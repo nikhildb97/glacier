@@ -153,18 +153,49 @@ type routerRequest struct {
 	InputType        string `json:"input_type"`
 }
 
+type recommendRequest struct {
+	Prompt           string `json:"prompt"`
+	UseCase          string `json:"use_case"`
+	DurationSeconds  int    `json:"duration_seconds"`
+	AspectRatio      string `json:"aspect_ratio"`
+	InputType        string `json:"input_type"`
+	Priority         string `json:"priority"`
+	BudgetLimitCents *int   `json:"budget_limit_cents"`
+}
+
+type recommendAdaptiveMeta struct {
+	Selection        *banditMetadata   `json:"selection,omitempty"`
+	RewardPrediction *rewardPrediction `json:"reward_prediction,omitempty"`
+	Drift            *driftMetrics     `json:"drift,omitempty"`
+}
+
+type recommendResponse struct {
+	ChosenModel             string                 `json:"chosen_model"`
+	Provider                string                 `json:"provider"`
+	RouteType               string                 `json:"route_type"`
+	FallbackModel           *string                `json:"fallback_model,omitempty"`
+	CandidateScores         []candidateScore       `json:"candidate_scores"`
+	EstimatedCostCents      int                    `json:"estimated_cost_cents"`
+	EstimatedLatencySeconds int                    `json:"estimated_latency_seconds"`
+	Reason                  string                 `json:"reason"`
+	PolicyUsed              string                 `json:"policy_used"`
+	AdaptiveMetadata        *recommendAdaptiveMeta `json:"adaptive_metadata,omitempty"`
+	OperatorExplanation     *operatorExplanation   `json:"operator_explanation,omitempty"`
+}
+
 type routerResponse struct {
-	SelectedModelID         string         `json:"selected_model_id"`
-	SelectedModelSlug       string         `json:"selected_model_slug"`
-	FallbackModelID         *string        `json:"fallback_model_id"`
-	FallbackModelSlug       *string        `json:"fallback_model_slug"`
-	EstimatedCostCents      int            `json:"estimated_cost_cents"`
-	EstimatedLatencySeconds int            `json:"estimated_latency_seconds"`
-	Reason                  string         `json:"reason"`
-	DecisionVersion         string         `json:"decision_version"`
-	PolicyUsed              string         `json:"policy_used"`
-	Candidates              []any          `json:"candidates"`
-	Weights                 map[string]any `json:"weights"`
+	SelectedModelID         string              `json:"selected_model_id"`
+	SelectedModelSlug       string              `json:"selected_model_slug"`
+	FallbackModelID         *string             `json:"fallback_model_id"`
+	FallbackModelSlug       *string             `json:"fallback_model_slug"`
+	EstimatedCostCents      int                 `json:"estimated_cost_cents"`
+	EstimatedLatencySeconds int                 `json:"estimated_latency_seconds"`
+	Reason                  string              `json:"reason"`
+	DecisionVersion         string              `json:"decision_version"`
+	PolicyUsed              string              `json:"policy_used"`
+	Candidates              []any            `json:"candidates"`
+	Weights                 map[string]any   `json:"weights"`
+	Adaptive                *adaptiveRouting `json:"adaptive,omitempty"`
 }
 
 type generationSummary struct {
@@ -269,6 +300,8 @@ func main() {
 		r.Get("/generations/status", state.getGenerationStatusSummary)
 		r.Get("/generations/{id}", state.getGeneration)
 		r.Post("/generations/{id}/feedback", state.submitFeedback)
+		r.Post("/routing/recommend", state.recommend)
+		r.Post("/routing/feedback", state.routingFeedback)
 	})
 
 	addr := ":" + cfg.apiPort
@@ -437,6 +470,12 @@ func (s *appState) createGeneration(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error("insert generation failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to create generation")
 		return
+	}
+
+	parsedGenerationID, _ := uuid.Parse(generationID)
+	if err := s.writeRoutingEvent(ctx, req.Prompt, req.Intent, &parsedGenerationID, routeResp); err != nil {
+		s.logger.Warn("routing event write failed; continuing",
+			"generation_id", generationID, "error", err)
 	}
 
 	if err := s.enqueueGeneration(ctx, generationID, req, routeResp, traceparent); err != nil {
@@ -758,6 +797,18 @@ func (s *appState) submitFeedback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) (routerResponse, error) {
+	return s.callRouterWithRequest(ctx, routerRequest{
+		Prompt:           req.Prompt,
+		Intent:           req.Intent,
+		Priority:         req.Priority,
+		DurationSeconds:  req.DurationSeconds,
+		AspectRatio:      req.AspectRatio,
+		BudgetLimitCents: req.BudgetLimitCents,
+		InputType:        "text",
+	})
+}
+
+func (s *appState) callRouterWithRequest(ctx context.Context, rr routerRequest) (routerResponse, error) {
 	if s.routerBreaker != nil && !s.routerBreaker.allow() {
 		s.logger.Warn("router circuit breaker open; failing fast")
 		return routerResponse{}, &apiError{
@@ -766,17 +817,7 @@ func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) 
 		}
 	}
 
-	routeReq := routerRequest{
-		Prompt:           req.Prompt,
-		Intent:           req.Intent,
-		Priority:         req.Priority,
-		DurationSeconds:  req.DurationSeconds,
-		AspectRatio:      req.AspectRatio,
-		BudgetLimitCents: req.BudgetLimitCents,
-		InputType:        "text",
-	}
-
-	body, err := json.Marshal(routeReq)
+	body, err := json.Marshal(rr)
 	if err != nil {
 		return routerResponse{}, err
 	}
@@ -794,7 +835,7 @@ func (s *appState) callRouter(ctx context.Context, req createGenerationRequest) 
 		resp, retryable, err := s.attemptRouterCall(ctx, body)
 		if err == nil {
 			if strings.TrimSpace(resp.PolicyUsed) == "" {
-				resp.PolicyUsed = req.Priority
+				resp.PolicyUsed = rr.Priority
 			}
 			if s.routerBreaker != nil {
 				s.routerBreaker.record(true)
@@ -1053,6 +1094,98 @@ func (s *appState) insertGeneration(
 	return generationID.String(), nil
 }
 
+type routingEventParams struct {
+	requestID           string
+	generationID        any // uuid.UUID or nil (NULL when no generation)
+	userID              uuid.UUID
+	prompt              string
+	useCase             string
+	candidateModels     []byte
+	chosenModel         string
+	chosenProvider      string
+	chosenRoute         string
+	scoringBreakdown    []byte
+	adaptiveMetadata    []byte
+	operatorExplanation string
+}
+
+func buildRoutingEventParams(prompt, useCase string, generationID *uuid.UUID, userID uuid.UUID, routeResp routerResponse) routingEventParams {
+	var genID any
+	if generationID != nil {
+		genID = *generationID
+	}
+	p := routingEventParams{
+		requestID:    uuid.New().String(),
+		generationID: genID,
+		userID:       userID,
+		prompt:       prompt,
+		useCase:      useCase,
+		chosenModel:  routeResp.SelectedModelSlug,
+		chosenRoute:  routeResp.PolicyUsed,
+	}
+
+	// Derive provider and route from bandit arm selection when available.
+	if ar := routeResp.Adaptive; ar != nil && ar.BanditMetadata != nil {
+		idx := ar.BanditMetadata.ArmIndex
+		if idx >= 0 && idx < len(ar.CandidateScores) {
+			p.chosenProvider = ar.CandidateScores[idx].Provider
+			p.chosenRoute = ar.CandidateScores[idx].RouteClass
+		}
+	}
+	// Fallback: first segment of the model slug.
+	if p.chosenProvider == "" {
+		parts := strings.SplitN(routeResp.SelectedModelSlug, "_", 2)
+		p.chosenProvider = parts[0]
+	}
+
+	if b, err := json.Marshal(routeResp.Candidates); err == nil {
+		p.candidateModels = b
+	} else {
+		p.candidateModels = []byte("[]")
+	}
+
+	if b, err := json.Marshal(map[string]any{"weights": routeResp.Weights, "candidates": routeResp.Candidates}); err == nil {
+		p.scoringBreakdown = b
+	} else {
+		p.scoringBreakdown = []byte("{}")
+	}
+
+	if ar := routeResp.Adaptive; ar != nil && ar.BanditMetadata != nil {
+		if b, err := json.Marshal(ar.BanditMetadata); err == nil {
+			p.adaptiveMetadata = b
+		}
+	}
+	if p.adaptiveMetadata == nil {
+		p.adaptiveMetadata = []byte("{}")
+	}
+
+	if ar := routeResp.Adaptive; ar != nil && ar.OperatorExplanation != nil {
+		if b, err := json.Marshal(ar.OperatorExplanation); err == nil {
+			p.operatorExplanation = string(b)
+		}
+	}
+
+	return p
+}
+
+func (s *appState) writeRoutingEvent(ctx context.Context, prompt, useCase string, generationID *uuid.UUID, routeResp routerResponse) error {
+	p := buildRoutingEventParams(prompt, useCase, generationID, s.cfg.demoUserID, routeResp)
+	_, err := s.db.Exec(ctx, `
+		INSERT INTO routing_events (
+			request_id, generation_id, user_id, prompt, use_case,
+			candidate_models, chosen_model, chosen_provider, chosen_route,
+			scoring_breakdown, adaptive_metadata, operator_explanation
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		ON CONFLICT (request_id) DO NOTHING
+	`,
+		p.requestID, p.generationID, p.userID, p.prompt, nullableString(p.useCase),
+		p.candidateModels, nullableString(p.chosenModel), nullableString(p.chosenProvider),
+		nullableString(p.chosenRoute), p.scoringBreakdown, p.adaptiveMetadata,
+		nullableString(p.operatorExplanation),
+	)
+	return err
+}
+
 func (s *appState) enqueueGeneration(ctx context.Context, generationID string, req createGenerationRequest, routeResp routerResponse, traceparent string) error {
 	data, err := s.queueJobBytes(generationID, req, routeResp, traceparent)
 	if err != nil {
@@ -1165,6 +1298,115 @@ func buildCreateResponse(summary generationSummary) createGenerationResponse {
 		Reason:                  summary.Reason,
 		PolicyUsed:              summary.PolicyUsed,
 	}
+}
+
+func validateRecommendRequest(req *recommendRequest) error {
+	if strings.TrimSpace(req.Prompt) == "" {
+		return errors.New("prompt is required")
+	}
+	if len(req.Prompt) > maxPromptLength {
+		return fmt.Errorf("prompt exceeds max length (%d characters)", maxPromptLength)
+	}
+	if strings.TrimSpace(req.UseCase) == "" {
+		return errors.New("use_case is required")
+	}
+	if req.DurationSeconds <= 0 {
+		return errors.New("duration_seconds must be positive")
+	}
+	if req.DurationSeconds > 30 {
+		return errors.New("duration_seconds exceeds max supported limit (30)")
+	}
+	if strings.TrimSpace(req.AspectRatio) == "" {
+		return errors.New("aspect_ratio is required")
+	}
+	if strings.TrimSpace(req.InputType) == "" {
+		return errors.New("input_type is required")
+	}
+	if req.BudgetLimitCents != nil && *req.BudgetLimitCents < 0 {
+		return errors.New("budget_limit_cents must be non-negative")
+	}
+	return nil
+}
+
+func buildRecommendResponse(routeResp routerResponse) recommendResponse {
+	resp := recommendResponse{
+		ChosenModel:             routeResp.SelectedModelSlug,
+		FallbackModel:           routeResp.FallbackModelSlug,
+		EstimatedCostCents:      routeResp.EstimatedCostCents,
+		EstimatedLatencySeconds: routeResp.EstimatedLatencySeconds,
+		Reason:                  routeResp.Reason,
+		PolicyUsed:              routeResp.PolicyUsed,
+		CandidateScores:         []candidateScore{},
+	}
+
+	// Slug-based fallbacks; overridden below when adaptive data is present.
+	parts := strings.SplitN(routeResp.SelectedModelSlug, "_", 2)
+	resp.Provider = parts[0]
+	resp.RouteType = routeResp.PolicyUsed
+
+	if ar := routeResp.Adaptive; ar != nil {
+		if ar.BanditMetadata != nil {
+			idx := ar.BanditMetadata.ArmIndex
+			if idx >= 0 && idx < len(ar.CandidateScores) {
+				resp.Provider = ar.CandidateScores[idx].Provider
+				resp.RouteType = ar.CandidateScores[idx].RouteClass
+			}
+		}
+		if ar.CandidateScores != nil {
+			resp.CandidateScores = ar.CandidateScores
+		}
+		resp.OperatorExplanation = ar.OperatorExplanation
+		if ar.BanditMetadata != nil || ar.RewardPrediction != nil || ar.DriftMetrics != nil {
+			resp.AdaptiveMetadata = &recommendAdaptiveMeta{
+				Selection:        ar.BanditMetadata,
+				RewardPrediction: ar.RewardPrediction,
+				Drift:            ar.DriftMetrics,
+			}
+		}
+	}
+	return resp
+}
+
+func (s *appState) recommend(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req recommendRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	if err := validateRecommendRequest(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Priority) == "" {
+		req.Priority = "balanced"
+	}
+
+	routeResp, err := s.callRouterWithRequest(ctx, routerRequest{
+		Prompt:           req.Prompt,
+		Intent:           req.UseCase,
+		Priority:         req.Priority,
+		DurationSeconds:  req.DurationSeconds,
+		AspectRatio:      req.AspectRatio,
+		BudgetLimitCents: req.BudgetLimitCents,
+		InputType:        req.InputType,
+	})
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) {
+			writeError(w, ae.StatusCode, ae.Message)
+			return
+		}
+		s.logger.Error("router call failed", "error", err)
+		writeError(w, http.StatusBadGateway, "router request failed")
+		return
+	}
+
+	if err := s.writeRoutingEvent(ctx, req.Prompt, req.UseCase, nil, routeResp); err != nil {
+		s.logger.Warn("routing event write failed; continuing", "error", err)
+	}
+
+	writeJSON(w, http.StatusOK, buildRecommendResponse(routeResp))
 }
 
 func validateCreateGenerationRequest(req *createGenerationRequest) error {
