@@ -44,6 +44,15 @@ export default function ModelIntelligencePage() {
   const costSavedVsPremium = Math.round(
     ((premium.costPerGenerationCents - avgCost) / premium.costPerGenerationCents) * 100,
   );
+
+  // Adaptive routing metrics
+  const totalSamples = models.reduce((sum, m) => sum + m.sampleCount, 0);
+  const avgFleetReward = models.reduce((sum, m) => sum + m.avgReward, 0) / models.length;
+  const avgFleetRlhf = models.reduce((sum, m) => sum + m.avgRlhfScore, 0) / models.length;
+  const bestRewardModel = [...models].sort((a, b) => b.avgReward - a.avgReward)[0];
+  const highestSuccessModel = [...models].sort((a, b) => b.successRate - a.successRate)[0];
+  const lowestErrorModel = [...models].sort((a, b) => a.errorRate - b.errorRate)[0];
+  const lowestUncertaintyModel = [...models].sort((a, b) => a.uncertainty - b.uncertainty)[0];
   const feedbackMetrics = [
     { label: "User ratings collected", value: "12,840" },
     { label: "Routing success rate", value: `${metrics.routingSuccessRate}%` },
@@ -147,6 +156,9 @@ export default function ModelIntelligencePage() {
         <IntelMetric label="Average latency saved" value={`${metrics.averageLatencySaved}%`} />
         <IntelMetric label="Average confidence" value={`${metrics.averageConfidence}%`} />
         <IntelMetric label="Models tracked" value={String(metrics.totalModelsTracked)} />
+        <IntelMetric label="Total samples observed" value={totalSamples.toLocaleString()} />
+        <IntelMetric label="Fleet avg reward" value={`${(avgFleetReward * 100).toFixed(1)}%`} />
+        <IntelMetric label="Fleet avg RLHF" value={`${(avgFleetRlhf * 100).toFixed(1)}%`} />
       </section>
 
       <ModelIntelligenceCharts models={models} metrics={metrics} />
@@ -196,6 +208,14 @@ export default function ModelIntelligencePage() {
           <IntelFact label="Tracked providers" value={String(providers.size)} />
           <IntelFact label="New models added this month" value="3 simulated imports" />
           <IntelFact label="Benchmark/import story" value="Provider evals and feedback imports queued" />
+        </IntelPanel>
+
+        <IntelPanel eyebrow="Adaptive Intelligence" title="Bandit routing signals">
+          <IntelFact label="Best avg reward" value={`${bestRewardModel.name} — ${(bestRewardModel.avgReward * 100).toFixed(1)}%`} />
+          <IntelFact label="Highest success rate" value={`${highestSuccessModel.name} — ${(highestSuccessModel.successRate * 100).toFixed(0)}%`} />
+          <IntelFact label="Lowest error rate" value={`${lowestErrorModel.name} — ${(lowestErrorModel.errorRate * 100).toFixed(0)}%`} />
+          <IntelFact label="Most confident estimate" value={`${lowestUncertaintyModel.name} — ${lowestUncertaintyModel.sampleCount.toLocaleString()} samples`} />
+          <IntelFact label="Total observed decisions" value={totalSamples.toLocaleString()} />
         </IntelPanel>
       </section>
 

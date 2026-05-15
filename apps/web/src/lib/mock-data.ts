@@ -26,6 +26,17 @@ export type VideoModel = {
   supportedInputTypes: SupportedInputType[];
   maxDurationSeconds: number;
   description: string;
+  // Adaptive routing observability fields (sourced from routing_events + routing_feedback)
+  avgReward: number;        // 0–1  composite RLHF + latency + cost reward
+  avgRlhfScore: number;     // 0–1  human preference signal
+  successRate: number;      // 0–1  fraction of jobs that reached succeeded state
+  errorRate: number;        // 0–1  fraction of jobs with provider_error = true
+  p95LatencyMs: number;     // 95th-percentile end-to-end latency in ms
+  avgCostUsd: number;       // average actual cost per generation in USD
+  sampleCount: number;      // number of observed routing decisions
+  uncertainty: number;      // 0–1  epistemic uncertainty from bandit reward model
+  bestUseCases: UseCaseKey[];  // ordered list of use cases where this model excels
+  weaknesses: string[];        // known failure modes, human-readable
 };
 
 export type OverviewMetrics = {
@@ -102,6 +113,16 @@ const models: VideoModel[] = [
     maxDurationSeconds: 16,
     description:
       "Industry-leading cinematic motion and camera control for premium brand films, product showcases, and high-fidelity visual narratives.",
+    avgReward: 0.82,
+    avgRlhfScore: 0.85,
+    successRate: 0.91,
+    errorRate: 0.05,
+    p95LatencyMs: 72000,
+    avgCostUsd: 1.42,
+    sampleCount: 3241,
+    uncertainty: 0.18,
+    bestUseCases: ["cinematic", "productAds"],
+    weaknesses: ["Highest cost per generation", "Slow for rapid iteration"],
   },
   {
     id: "kling-2",
@@ -128,6 +149,16 @@ const models: VideoModel[] = [
     maxDurationSeconds: 16,
     description:
       "Exceptional physics-based motion realism for live-action footage, product interaction scenes, and natural human movement sequences.",
+    avgReward: 0.79,
+    avgRlhfScore: 0.81,
+    successRate: 0.89,
+    errorRate: 0.06,
+    p95LatencyMs: 84000,
+    avgCostUsd: 1.20,
+    sampleCount: 2187,
+    uncertainty: 0.21,
+    bestUseCases: ["cinematic", "socialReels"],
+    weaknesses: ["Slower inference", "Higher cost than budget tier"],
   },
   {
     id: "pika-2",
@@ -154,6 +185,16 @@ const models: VideoModel[] = [
     maxDurationSeconds: 8,
     description:
       "Fast, cost-effective generation optimized for short-form social reels, animated clips, and rapid creative iteration at scale.",
+    avgReward: 0.74,
+    avgRlhfScore: 0.76,
+    successRate: 0.92,
+    errorRate: 0.04,
+    p95LatencyMs: 38000,
+    avgCostUsd: 0.62,
+    sampleCount: 4812,
+    uncertainty: 0.14,
+    bestUseCases: ["socialReels", "animation"],
+    weaknesses: ["Limited max duration", "Less control over cinematic framing"],
   },
   {
     id: "luma-dream",
@@ -180,6 +221,16 @@ const models: VideoModel[] = [
     maxDurationSeconds: 10,
     description:
       "Photorealistic output with strong scene coherence and fast turnaround for product photography-style motion and architectural shots.",
+    avgReward: 0.76,
+    avgRlhfScore: 0.78,
+    successRate: 0.88,
+    errorRate: 0.07,
+    p95LatencyMs: 48000,
+    avgCostUsd: 0.95,
+    sampleCount: 1893,
+    uncertainty: 0.22,
+    bestUseCases: ["stockFootage", "cinematic"],
+    weaknesses: ["Less prompt flexibility", "Inconsistent composition on complex scenes"],
   },
   {
     id: "stable-video",
@@ -206,6 +257,16 @@ const models: VideoModel[] = [
     maxDurationSeconds: 6,
     description:
       "Open-weight model ideal for rapid drafts, internal previews, and budget-sensitive campaigns where cost efficiency is the top priority.",
+    avgReward: 0.63,
+    avgRlhfScore: 0.64,
+    successRate: 0.85,
+    errorRate: 0.09,
+    p95LatencyMs: 60000,
+    avgCostUsd: 0.30,
+    sampleCount: 2956,
+    uncertainty: 0.28,
+    bestUseCases: ["socialReels", "stockFootage"],
+    weaknesses: ["Lower production polish", "Weak prompt adherence on complex scenes", "Short max duration"],
   },
   {
     id: "hailuo-ai",
@@ -232,6 +293,16 @@ const models: VideoModel[] = [
     maxDurationSeconds: 12,
     description:
       "High-reliability general-purpose model with strong cross-category performance and consistent output quality across diverse prompt types.",
+    avgReward: 0.77,
+    avgRlhfScore: 0.79,
+    successRate: 0.91,
+    errorRate: 0.05,
+    p95LatencyMs: 56000,
+    avgCostUsd: 1.10,
+    sampleCount: 1654,
+    uncertainty: 0.19,
+    bestUseCases: ["productAds", "socialReels"],
+    weaknesses: ["No standout specialty", "Higher cost than budget tier"],
   },
 ];
 
@@ -251,6 +322,8 @@ const cloneModel = (model: VideoModel): VideoModel => ({
   useCaseStrengths: { ...model.useCaseStrengths },
   supportedAspectRatios: [...model.supportedAspectRatios],
   supportedInputTypes: [...model.supportedInputTypes],
+  bestUseCases: [...model.bestUseCases],
+  weaknesses: [...model.weaknesses],
 });
 
 const getOverallScore = (model: VideoModel): number =>

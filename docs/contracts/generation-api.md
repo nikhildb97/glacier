@@ -93,6 +93,28 @@ Response:
 ## POST /v1/generations/{id}/feedback
 
 Upserts feedback for `(generation_id, user_id)`: a second POST replaces the prior row (HTTP `200` with `{"status":"ok"}`).
+
+> **Routing feedback** (RLHF scores, latency, cost observations, computed reward) is submitted
+> via `POST /v1/routing/feedback` using the `request_id` from the routing event, not this
+> endpoint. See `adaptive-routing-api.md` for that contract.
+
+## Adaptive routing on generation decisions
+
+When adaptive routing is active, `routing_decisions` rows receive additional columns
+(migration `011_routing_decisions_adaptive_metadata.sql`):
+
+| Column | Type | Description |
+|---|---|---|
+| `adaptive_metadata` | `jsonb` | `banditMetadata` from the router adaptive block |
+| `reward_prediction` | `jsonb` | `rewardPrediction` from the router adaptive block |
+| `bandit_policy` | `text` | Policy name (e.g. `"ucb_bandit"`) |
+| `drift_score` | `double precision` | Model-level drift proxy from the selection event |
+| `operator_explanation` | `text` | JSON-serialised `operatorExplanation` block |
+
+The generation API response (`POST /v1/generations`) does not currently surface these
+columns — they are accessible via `routing_events` using the `request_id` written at
+generation time. The `POST /v1/routing/recommend` response does return `adaptive_metadata`
+and `operator_explanation` directly. See `adaptive-routing-api.md`.
 ```json
 {
   "visual_quality_score": 5,
