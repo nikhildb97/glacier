@@ -8,6 +8,7 @@ mod events;
 mod launcher;
 mod paths;
 mod runs;
+mod schemas;
 
 #[derive(Parser)]
 #[command(name = "rlhf", about = "Glacier RLHF control plane", version)]

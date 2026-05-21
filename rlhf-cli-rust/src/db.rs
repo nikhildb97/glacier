@@ -135,6 +135,17 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
         "usage",
         "usage TEXT NOT NULL DEFAULT 'training'",
     )?;
+    // datasets: lineage + reviewer notes added in v0.3.
+    add_if_missing("datasets", "source", "source TEXT")?;
+    add_if_missing("datasets", "notes", "notes TEXT")?;
+    add_if_missing("datasets", "parent_name", "parent_name TEXT")?;
+    add_if_missing("datasets", "parent_version", "parent_version TEXT")?;
+    add_if_missing(
+        "datasets",
+        "schema_version",
+        "schema_version TEXT NOT NULL DEFAULT '1.0'",
+    )?;
+    add_if_missing("datasets", "split", "split TEXT")?;
     Ok(())
 }
 
