@@ -4,26 +4,31 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repo shape
 
-This repo holds **two coexisting products** in one tree:
+This repo holds **three coexisting layers** in one tree:
 
 - **Phase 1 backend** — a video-generation orchestration platform: `apps/api-go` (Go, chi/pgx/go-redis), `apps/router-rust` (Rust Axum + sqlx), `apps/worker-rust` (Rust Axum + sqlx + Redis), Postgres + Redis. Real services, real DB, real queue.
 - **Phase 2 frontend** — `apps/web` (Next.js 16 + React 19 + TS, Vercel-deployable). A standalone VC demo with **no backend calls** — all routing logic runs client-side against static mock data.
+- **RLHF Python layer** — `rlhf/` (FastAPI + PyTorch, CPU-only) is a reward-model service the Rust router calls per `/route` decision to blend a learned `predicted_reward` into its bandit score. `rlhf/use_cases/customer_support/` is a separate end-to-end SFT + DPO pipeline for a small open LLM — unrelated to video routing, shares only the venv.
 
-Treat the two halves as independent unless the user says otherwise. `AGENTS.md` is the source of truth for Phase 2 product focus and rules; the current product priority is the Phase 2 demo. Do not introduce backend dependencies, paid APIs, or real model calls into `apps/web`.
+Treat the layers as independent unless the user says otherwise. `AGENTS.md` is the source of truth for Phase 2 product focus and rules; the current product priority is the Phase 2 demo. Do not introduce backend dependencies, paid APIs, or real model calls into `apps/web`.
 
-The Rust workspace at the repo root (`Cargo.toml`) only includes the two Rust crates — Go and the web app are independent.
+For the VC narrative, the **RLHF story is the visible UI→backend→next-recommendation loop, not internal training**. The training pipeline in `rlhf/` is real, but pitch and demo work should emphasize the closed feedback loop in the product, not the model internals.
+
+The Rust workspace at the repo root (`Cargo.toml`) only includes the two Rust crates — Go, the web app, and the Python layer are independent.
 
 ## Big-picture flow (Phase 1)
 
 ```
 Client → api-go (:8080) → router-rust (:8081) → Postgres
+                              ↓ (per /route)
+                          rlhf server (:8090, FastAPI) → reward_head.pkl
               ↓
      generation_outbox (Postgres) → Redis list (generation_jobs)
               ↓
          worker-rust (:8082) → Postgres
 ```
 
-The router is the **optimizer**. Every `/route` call runs: feature extraction → hard filters → static weighted score → reward prediction adjustments → uncertainty estimation → bandit selection (UCB / ε-greedy / Thompson / static) → drift-adjusted exploration → deterministic explanation string. See README "Adaptive Routing MVP" for the full formulas and env-var tuning knobs (`GLACIER_ROUTING_POLICY`, `GLACIER_EPSILON`, `GLACIER_UCB_BETA`, `GLACIER_DRIFT_RHO`, etc.).
+The router is the **optimizer**. Every `/route` call runs: feature extraction → hard filters → static weighted score → reward prediction adjustments (blended with the rlhf server's `predicted_reward` when reachable) → uncertainty estimation → bandit selection (UCB / ε-greedy / Thompson / static) → drift-adjusted exploration → deterministic explanation string. See README "Adaptive Routing MVP" for the full formulas and env-var tuning knobs (`GLACIER_ROUTING_POLICY`, `GLACIER_EPSILON`, `GLACIER_UCB_BETA`, `GLACIER_DRIFT_RHO`, etc.).
 
 **RLHF comment parsing is deterministic keyword matching — there are no LLM/external API calls anywhere in routing or feedback.** Do not introduce one without explicit ask.
 
@@ -48,6 +53,32 @@ cd apps/web         && npm run dev   # :3000
 ```
 
 **Docker**: `make up` / `make migrate` / `make logs` / `make down`.
+
+**RLHF reward-model service** (FastAPI on :8090, called by router-rust per `/route`):
+
+```bash
+# One-time: python3 -m venv rlhf/.venv && source rlhf/.venv/bin/activate
+#           pip install --index-url https://download.pytorch.org/whl/cpu torch
+#           pip install -r rlhf/requirements.txt
+
+make rlhf-bootstrap     # gen synthetic prefs + train reward_head.pkl (one-time)
+make rlhf-serve         # uvicorn rlhf.server:app --port 8090 — router calls /score
+make rlhf-online        # long-lived: polls routing_feedback, SGD step, /reload server
+make rlhf-eval          # holdout accuracy + use-case top-1 hit rate
+```
+
+**Customer-support SFT + DPO pipeline** (`rlhf/use_cases/customer_support/`, orchestrated via `pipeline.py` + `config.yaml`, shares the `rlhf/.venv`):
+
+```bash
+make cs-pipeline        # end-to-end: generate → export → sft → dpo → eval
+make cs-generate        # generate candidate responses from starter prompts
+make cs-label           # streamlit labeler — pick chosen/rejected per prompt
+make cs-export          # turn labels into SFT/DPO jsonl
+make cs-sft             # supervised fine-tune of a small open LLM (Qwen2.5-1.5B or similar)
+make cs-dpo             # DPO from preference pairs
+make cs-eval            # held-out eval
+make cs-pairwise        # streamlit side-by-side eval viewer
+```
 
 **Tests**:
 
@@ -81,3 +112,5 @@ cd apps/web && npm run build    # full Next build (Vercel parity)
 - **Policy fallback is `ucb`, not `static`**: an unknown `GLACIER_ROUTING_POLICY` value falls back to `ucb`. Use `static`/`none` explicitly to disable bandit selection.
 - **Redis queue inspection**: `redis-cli LLEN generation_jobs`.
 - **Drift windows are wall-clock 1h "recent" vs hours 1–2 ago "baseline"** over `routing_feedback`. Without recent feedback rows, drift will be near zero — seed history (`make seed-history`) before testing drift-driven exploration changes.
+- **rlhf server is optional at runtime**: if `:8090` is unreachable, the router falls back to its built-in reward-prediction adjustments. Don't add a hard dependency. The `rlhf-online` updater hot-reloads the FastAPI process via `POST /reload` — restarting the server manually drops the in-memory model state until the next reload.
+- **Two distinct RLHF projects, do not conflate**: `rlhf/` is the video-routing reward head (sentence-transformer + tiny MLP, DPO loss over model-choice preferences). `rlhf/use_cases/customer_support/` is an SFT + DPO fine-tune of a small open LLM over text replies — different data shape, different model, different goals.
