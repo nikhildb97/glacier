@@ -13,3 +13,10 @@ data/preference_pairs.jsonl
 data/edited_ideals.jsonl
 data/sft_examples.jsonl
 data/raw_prompts.jsonl
+
+# Eval outputs (regenerable). eval_examples.jsonl is committed.
+data/eval_results.jsonl
+data/human_pairwise.jsonl
+data/eval_report.md
+data/eval_summary.csv
+data/eval_details.csv
