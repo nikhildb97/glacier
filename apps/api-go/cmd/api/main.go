@@ -170,6 +170,7 @@ type recommendAdaptiveMeta struct {
 }
 
 type recommendResponse struct {
+	RequestID               string                 `json:"request_id"`
 	ChosenModel             string                 `json:"chosen_model"`
 	Provider                string                 `json:"provider"`
 	RouteType               string                 `json:"route_type"`
@@ -473,7 +474,7 @@ func (s *appState) createGeneration(w http.ResponseWriter, r *http.Request) {
 	}
 
 	parsedGenerationID, _ := uuid.Parse(generationID)
-	if err := s.writeRoutingEvent(ctx, req.Prompt, req.Intent, &parsedGenerationID, routeResp); err != nil {
+	if _, err := s.writeRoutingEvent(ctx, req.Prompt, req.Intent, &parsedGenerationID, routeResp); err != nil {
 		s.logger.Warn("routing event write failed; continuing",
 			"generation_id", generationID, "error", err)
 	}
@@ -1168,7 +1169,7 @@ func buildRoutingEventParams(prompt, useCase string, generationID *uuid.UUID, us
 	return p
 }
 
-func (s *appState) writeRoutingEvent(ctx context.Context, prompt, useCase string, generationID *uuid.UUID, routeResp routerResponse) error {
+func (s *appState) writeRoutingEvent(ctx context.Context, prompt, useCase string, generationID *uuid.UUID, routeResp routerResponse) (string, error) {
 	p := buildRoutingEventParams(prompt, useCase, generationID, s.cfg.demoUserID, routeResp)
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO routing_events (
@@ -1183,7 +1184,7 @@ func (s *appState) writeRoutingEvent(ctx context.Context, prompt, useCase string
 		nullableString(p.chosenRoute), p.scoringBreakdown, p.adaptiveMetadata,
 		nullableString(p.operatorExplanation),
 	)
-	return err
+	return p.requestID, err
 }
 
 func (s *appState) enqueueGeneration(ctx context.Context, generationID string, req createGenerationRequest, routeResp routerResponse, traceparent string) error {
@@ -1402,11 +1403,14 @@ func (s *appState) recommend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.writeRoutingEvent(ctx, req.Prompt, req.UseCase, nil, routeResp); err != nil {
+	requestID, err := s.writeRoutingEvent(ctx, req.Prompt, req.UseCase, nil, routeResp)
+	if err != nil {
 		s.logger.Warn("routing event write failed; continuing", "error", err)
 	}
 
-	writeJSON(w, http.StatusOK, buildRecommendResponse(routeResp))
+	resp := buildRecommendResponse(routeResp)
+	resp.RequestID = requestID
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func validateCreateGenerationRequest(req *createGenerationRequest) error {

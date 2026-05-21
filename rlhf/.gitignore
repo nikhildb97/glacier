@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+models/*.pkl
+data/prompt_embeddings.npy
+data/prompts.jsonl
+data/preferences_synthetic.jsonl
+data/pairs_raw.jsonl

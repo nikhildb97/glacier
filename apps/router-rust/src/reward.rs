@@ -65,6 +65,31 @@ pub fn predict_reward_for_candidate(
     perf: Option<&ModelPerformanceStats>,
     drift: Option<&DriftMetrics>,
 ) -> RewardPrediction {
+    // Backwards-compatible wrapper: no learned signal → behaviour identical
+    // to the pre-RLHF implementation. All existing tests rely on this.
+    predict_reward_for_candidate_with_learned(state, candidate, perf, drift, None, 0.0)
+}
+
+/// Same as `predict_reward_for_candidate` plus a `learned_reward` term coming
+/// from the rlhf-server's prompt-aware reward head.
+///
+/// `learned_reward` is expected to be in [0, 1]; pass `None` when the rlhf
+/// service is unreachable AND the fallback table also has no row for this
+/// candidate. `weight` controls how strongly the learned signal pulls the
+/// final prediction (set from `GLACIER_LEARNED_REWARD_WEIGHT`, defaults
+/// to 0.25 in the binary).
+///
+/// The learned contribution is `(learned_reward - base) * weight`, symmetric
+/// with the historical-performance term, so a zero weight collapses to the
+/// pre-RLHF formula and adds no contribution key to the breakdown.
+pub fn predict_reward_for_candidate_with_learned(
+    state: &AdaptiveStateFeatures,
+    candidate: &CandidateInput,
+    perf: Option<&ModelPerformanceStats>,
+    drift: Option<&DriftMetrics>,
+    learned_reward: Option<f64>,
+    weight: f64,
+) -> RewardPrediction {
     let mut contributions: HashMap<String, f64> = HashMap::new();
 
     // ── Base ──────────────────────────────────────────────────────────────────
@@ -112,12 +137,25 @@ pub fn predict_reward_for_candidate(
     };
     contributions.insert("historical_performance".into(), historical_adj);
 
+    // ── Learned reward head (rlhf-server) ────────────────────────────────────
+    // Only contributes when the rlhf-server returned a value AND a non-zero
+    // blend weight is configured. Symmetric with `historical_adj` — pulls the
+    // prediction toward the learned score by `weight` of the gap.
+    let learned_adj = match learned_reward {
+        Some(lr) if weight > 0.0 => (lr.clamp(0.0, 1.0) - base) * weight.clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    if learned_reward.is_some() && weight > 0.0 {
+        contributions.insert("learned_reward".into(), learned_adj);
+    }
+
     let predicted_reward = (base
         + ucm_adj
         + reliability_adj
         - cost_penalty
         - latency_penalty
-        + historical_adj)
+        + historical_adj
+        + learned_adj)
         .clamp(0.0, 1.0);
 
     // ── Uncertainty ───────────────────────────────────────────────────────────

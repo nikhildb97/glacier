@@ -7,7 +7,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
-use std::{cmp::Ordering, env, net::SocketAddr, sync::Arc, time::Duration};
+use std::{cmp::Ordering, collections::HashMap, env, net::SocketAddr, sync::Arc, time::Duration};
 use tracing::info;
 use uuid::Uuid;
 
@@ -25,7 +25,7 @@ pub use features::{
 };
 
 mod reward;
-pub use reward::{predict_reward_for_candidate, CandidateInput};
+pub use reward::{predict_reward_for_candidate, predict_reward_for_candidate_with_learned, CandidateInput};
 
 mod drift;
 use drift::{assemble_drift, ScalarWindow};
@@ -38,6 +38,24 @@ struct AppState {
     db: PgPool,
     reliability_floor: f64,
     adaptive: AdaptiveRoutingConfig,
+    /// Configuration for the learned reward signal sourced from rlhf-server.
+    /// `url == None` disables the HTTP call entirely; the table fallback
+    /// still applies when configured.
+    learned_reward: LearnedRewardConfig,
+    /// Shared HTTP client for outbound calls. `reqwest::Client` is internally
+    /// Arc-backed so clones are cheap and `AppState: Clone` stays trivial.
+    http: reqwest::Client,
+}
+
+#[derive(Clone, Debug)]
+struct LearnedRewardConfig {
+    /// Base URL of the rlhf-server (no trailing slash). `None` skips the HTTP
+    /// call and goes straight to the table fallback.
+    url: Option<String>,
+    /// Blend weight passed to predict_reward_for_candidate_with_learned. Zero
+    /// disables the learned contribution entirely (router behaves as today).
+    weight: f64,
+    timeout: Duration,
 }
 
 #[derive(Deserialize)]
@@ -298,10 +316,30 @@ async fn main() -> anyhow::Result<()> {
         info!("adaptive routing disabled; using static weighted routing");
     }
 
+    let learned_reward = load_learned_reward_config();
+    if learned_reward.weight > 0.0 {
+        info!(
+            url = ?learned_reward.url,
+            weight = learned_reward.weight,
+            timeout_ms = learned_reward.timeout.as_millis() as u64,
+            "learned reward signal enabled"
+        );
+    } else {
+        info!("learned reward signal disabled (weight=0)");
+    }
+
+    let http = reqwest::Client::builder()
+        .timeout(learned_reward.timeout)
+        .pool_idle_timeout(Some(Duration::from_secs(60)))
+        .build()
+        .expect("reqwest client init");
+
     let state = Arc::new(AppState {
         db: pool,
         reliability_floor,
         adaptive,
+        learned_reward,
+        http,
     });
 
     let app = Router::new()
@@ -376,6 +414,23 @@ fn parse_f64_env(key: &str, default: f64, min: f64, max: f64) -> f64 {
         .and_then(|v| v.trim().parse::<f64>().ok())
         .map(|v| v.clamp(min, max))
         .unwrap_or(default)
+}
+
+fn load_learned_reward_config() -> LearnedRewardConfig {
+    let url = env::var("RLHF_SERVER_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    let weight = parse_f64_env("GLACIER_LEARNED_REWARD_WEIGHT", 0.25, 0.0, 1.0);
+    let timeout_ms = env::var("GLACIER_LEARNED_REWARD_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(50);
+    LearnedRewardConfig {
+        url,
+        weight,
+        timeout: Duration::from_millis(timeout_ms.max(5)),
+    }
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, Json<HealthResponse>) {
@@ -459,6 +514,20 @@ async fn route_handler(
             None
         };
 
+    // One-shot fetch of learned rewards for all candidates from rlhf-server,
+    // with table fallback. Empty map ⇒ no learned signal contributes below.
+    let candidate_slugs: Vec<String> = scored.iter().map(|s| s.model.model_slug.clone()).collect();
+    let learned_rewards = fetch_learned_rewards(
+        state.as_ref(),
+        &req.prompt,
+        &req.intent,
+        req.duration_seconds,
+        &state_features.aspect_ratio_category,
+        state_features.cost_sensitive,
+        &candidate_slugs,
+    )
+    .await;
+
     for s in &mut scored {
         let perf = fetch_model_performance_snapshot(
             &state.db,
@@ -476,11 +545,14 @@ async fn route_handler(
             latency_estimate_ms: s.estimated_latency_seconds * 1000,
             base_router_score:   s.final_score,
         };
-        let rp = predict_reward_for_candidate(
+        let learned = learned_rewards.get(&s.model.model_slug).copied();
+        let rp = predict_reward_for_candidate_with_learned(
             &state_features,
             &ci,
             perf.as_ref(),
             db_drift.as_ref().map(|(dm, _)| dm),
+            learned,
+            state.learned_reward.weight,
         );
         s.predicted_reward = rp.predicted_reward;
         s.uncertainty      = rp.uncertainty;
@@ -825,6 +897,88 @@ async fn load_active_models(db: &PgPool) -> Result<Vec<ModelRecord>, sqlx::Error
     )
     .fetch_all(db)
     .await
+}
+
+/// Fetch a `{model_slug -> predicted_reward}` map for the given request from
+/// the rlhf-server.  On any error (URL not configured, timeout, non-2xx,
+/// missing model in response) falls through to the `learned_reward_scores`
+/// table lookup; on table failure returns an empty map.  Routing must never
+/// fail because the learned-reward signal is unavailable.
+async fn fetch_learned_rewards(
+    state: &AppState,
+    prompt: &str,
+    use_case: &str,
+    duration_seconds: i32,
+    aspect_ratio_bucket: &str,
+    budget_sensitive: bool,
+    candidates: &[String],
+) -> HashMap<String, f64> {
+    if state.learned_reward.weight <= 0.0 || candidates.is_empty() {
+        return HashMap::new();
+    }
+
+    // ── 1. rlhf-server HTTP call ──────────────────────────────────────────────
+    if let Some(base) = &state.learned_reward.url {
+        let body = serde_json::json!({
+            "prompt": prompt,
+            "use_case": use_case,
+            "features": {
+                "duration_seconds": duration_seconds,
+                "aspect_ratio_bucket": aspect_ratio_bucket,
+                "budget_sensitive": budget_sensitive,
+            },
+            "candidates": candidates,
+        });
+        let url = format!("{base}/score");
+        match state.http.post(&url).json(&body).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+                Ok(json) => {
+                    if let Some(map) = json.get("predictions").and_then(|p| p.as_object()) {
+                        let mut out = HashMap::with_capacity(map.len());
+                        for (k, v) in map {
+                            if let Some(f) = v.as_f64() {
+                                out.insert(k.clone(), f);
+                            }
+                        }
+                        if !out.is_empty() {
+                            return out;
+                        }
+                    }
+                    tracing::warn!(%url, "rlhf-server response had no predictions");
+                }
+                Err(e) => {
+                    tracing::warn!(%url, error = %e, "rlhf-server response not JSON");
+                }
+            },
+            Ok(resp) => {
+                tracing::warn!(%url, status = resp.status().as_u16(), "rlhf-server non-2xx");
+            }
+            Err(e) => {
+                tracing::warn!(%url, error = %e, "rlhf-server unreachable; using table fallback");
+            }
+        }
+    }
+
+    // ── 2. Postgres learned_reward_scores fallback ───────────────────────────
+    match sqlx::query_as::<_, (String, f64)>(
+        r#"
+        SELECT model_id, predicted_reward
+        FROM learned_reward_scores
+        WHERE use_case = $1
+          AND model_id = ANY($2)
+        "#,
+    )
+    .bind(use_case)
+    .bind(candidates)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "learned_reward_scores fallback failed");
+            HashMap::new()
+        }
+    }
 }
 
 /// Return the most recent `model_performance_snapshots` row for the given

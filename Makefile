@@ -1,9 +1,11 @@
 SHELL := /bin/zsh
 
-.PHONY: up down logs migrate migrate-local snapshots-local replay-local seed-history
+.PHONY: up down logs migrate migrate-local snapshots-local replay-local seed-history \
+        rlhf-bootstrap rlhf-serve rlhf-online rlhf-eval
 
 DATABASE_URL  ?= postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable
 WINDOW_HOURS  ?= 24
+RLHF_PY       ?= rlhf/.venv/bin/python
 
 up:
 	docker compose up -d
@@ -33,3 +35,21 @@ replay-local:
 N ?= 80
 seed-history:
 	python3 db/seeds/002_adaptive_history.py --rows $(N)
+
+# ── RLHF reward-model pipeline (rlhf/) ───────────────────────────────────────
+# One-time bootstrap: generate synthetic prefs + train the reward head.
+rlhf-bootstrap:
+	$(RLHF_PY) rlhf/scripts/01_generate_synthetic_prefs.py
+	$(RLHF_PY) rlhf/scripts/02_train_reward_model.py
+
+# Run the FastAPI server that router-rust calls per /route decision.
+rlhf-serve:
+	$(RLHF_PY) -m uvicorn rlhf.server:app --host 127.0.0.1 --port 8090
+
+# Long-lived poller that watches routing_feedback and hot-reloads the server.
+rlhf-online:
+	$(RLHF_PY) rlhf/scripts/03_online_update.py
+
+# Holdout accuracy + use-case top-1 hit rate.
+rlhf-eval:
+	$(RLHF_PY) rlhf/scripts/04_eval.py
