@@ -1,0 +1,4 @@
+# Local candidate generation via Ollama. No model libraries here — Ollama
+# manages the weights; this file only needs the HTTP client + a progress bar.
+httpx>=0.27,<1.0
+tqdm>=4.66,<5.0
