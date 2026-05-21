@@ -112,5 +112,36 @@ pub fn open(db_path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(db_path)?;
     conn.execute_batch(SCHEMA)?;
+    apply_migrations(&conn)?;
     Ok(conn)
+}
+
+/// Idempotent post-schema migrations. Each step inspects the live table layout
+/// before mutating, so applying twice is safe.
+fn apply_migrations(conn: &Connection) -> Result<()> {
+    let add_if_missing = |table: &str, column: &str, ddl: &str| -> Result<()> {
+        let cols = list_columns(conn, table)?;
+        if !cols.iter().any(|c| c == column) {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {ddl}"), [])?;
+        }
+        Ok(())
+    };
+    // labels: reviewer-facing extensions added in v0.2.
+    add_if_missing("labels", "reason", "reason TEXT")?;
+    add_if_missing("labels", "category", "category TEXT")?;
+    add_if_missing("labels", "ideal_response", "ideal_response TEXT")?;
+    add_if_missing(
+        "labels",
+        "usage",
+        "usage TEXT NOT NULL DEFAULT 'training'",
+    )?;
+    Ok(())
+}
+
+fn list_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(cols)
 }

@@ -1,12 +1,17 @@
-"""Export labels into SFT (chat-template) + DPO (pairwise) JSONL.
+"""Export labels into SFT (chat-template), DPO (pairwise), and eval JSONL.
 
 Reads labels from either a JSONL path (config: `labels_jsonl`) or from the SQLite
 labels table (config: `source: db`, default). Workers don't write to SQLite, but
 read-only queries are fine.
 
-Writes:
-    <artifact_dir>/sft.jsonl   — {"messages": [{"role": "user", ...}, {"role": "assistant", ...}]}
-    <artifact_dir>/dpo.jsonl   — {"prompt": ..., "chosen": ..., "rejected": ...}
+Writes (into <artifact_dir>):
+    sft.jsonl   — {"messages": [{"role": "user", ...}, {"role": "assistant", ...}]}
+                  rows where usage='training'.
+                  Assistant content = ideal_response if set, else chosen.
+    dpo.jsonl   — {"prompt": ..., "chosen": ..., "rejected": ...}
+                  rows where usage='training' AND chosen + rejected non-empty.
+    eval.jsonl  — {"prompt_id": ..., "prompt": ..., "ideal": ...}
+                  rows where usage='eval'. ideal = ideal_response if set, else chosen.
 
 Config keys (see configs/experiments/export-v1.yaml):
     source:        "db" (default) | "jsonl"
@@ -16,6 +21,7 @@ Config keys (see configs/experiments/export-v1.yaml):
     limit:         optional int
     sft_filename:  default "sft.jsonl"
     dpo_filename:  default "dpo.jsonl"
+    eval_filename: default "eval.jsonl"
 """
 from __future__ import annotations
 
@@ -39,18 +45,24 @@ def _from_db(db_path: Path, where: str | None, limit: int | None) -> Iterable[di
     where_sql = f" WHERE {where}" if where else ""
     limit_sql = f" LIMIT {int(limit)}" if limit else ""
     sql = (
-        "SELECT prompt_id, prompt, chosen_text, rejected_text "
+        "SELECT prompt_id, prompt, chosen_text, rejected_text, "
+        "       COALESCE(ideal_response, '') AS ideal, "
+        "       COALESCE(usage, 'training') AS usage, "
+        "       COALESCE(category, '') AS category "
         f"FROM labels{where_sql} ORDER BY created_at ASC{limit_sql}"
     )
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         cur = conn.execute(sql)
-        for prompt_id, prompt, chosen, rejected in cur:
+        for prompt_id, prompt, chosen, rejected, ideal, usage, category in cur:
             yield {
                 "prompt_id": prompt_id,
                 "prompt": prompt,
                 "chosen": chosen,
                 "rejected": rejected,
+                "ideal_response": ideal or None,
+                "usage": usage,
+                "category": category,
             }
     finally:
         conn.close()
@@ -58,9 +70,26 @@ def _from_db(db_path: Path, where: str | None, limit: int | None) -> Iterable[di
 
 def _from_jsonl(path: Path) -> Iterable[dict[str, Any]]:
     for row in read_jsonl(path):
-        if not row.get("chosen") or not row.get("rejected"):
+        usage = row.get("usage", "training")
+        if usage == "skip":
             continue
-        yield row
+        yield {
+            "prompt_id": row.get("prompt_id", ""),
+            "prompt": row.get("prompt", ""),
+            "chosen": row.get("chosen", ""),
+            "rejected": row.get("rejected", ""),
+            "ideal_response": row.get("ideal_response"),
+            "usage": usage,
+            "category": row.get("category", ""),
+        }
+
+
+def _sft_target(row: dict[str, Any]) -> str:
+    """Prefer the reviewer's ideal_response over chosen for SFT output."""
+    ideal = row.get("ideal_response")
+    if isinstance(ideal, str) and ideal.strip():
+        return ideal
+    return row.get("chosen", "")
 
 
 def main() -> int:
@@ -86,30 +115,81 @@ def main() -> int:
         else:
             raise ValueError(f"unknown source: {source!r}; use 'db' or 'jsonl'")
 
+        # Drop skip rows defensively in case the DB query didn't filter them.
+        rows = [r for r in rows if r.get("usage") != "skip"]
+
         if not rows:
-            em.log("no labels found — emitting empty files", level="warn")
+            em.log("no usable labels found — emitting empty files", level="warn")
 
         sft_path = args.artifact_dir / cfg.get("sft_filename", "sft.jsonl")
         dpo_path = args.artifact_dir / cfg.get("dpo_filename", "dpo.jsonl")
-        with open(sft_path, "w", encoding="utf-8") as fsft, open(dpo_path, "w", encoding="utf-8") as fdpo:
+        eval_path = args.artifact_dir / cfg.get("eval_filename", "eval.jsonl")
+
+        n_sft = 0
+        n_dpo = 0
+        n_eval = 0
+        with (
+            open(sft_path, "w", encoding="utf-8") as fsft,
+            open(dpo_path, "w", encoding="utf-8") as fdpo,
+            open(eval_path, "w", encoding="utf-8") as fev,
+        ):
             for r in rows:
                 prompt = r["prompt"]
-                chosen = r["chosen"]
-                rejected = r["rejected"]
-                fsft.write(json.dumps({"messages": [
-                    {"role": "user", "content": prompt},
-                    {"role": "assistant", "content": chosen},
-                ]}, ensure_ascii=False) + "\n")
-                fdpo.write(json.dumps({
-                    "prompt": prompt,
-                    "chosen": chosen,
-                    "rejected": rejected,
-                }, ensure_ascii=False) + "\n")
+                usage = r["usage"]
+                if usage == "training":
+                    assistant = _sft_target(r)
+                    if assistant:
+                        fsft.write(
+                            json.dumps(
+                                {
+                                    "messages": [
+                                        {"role": "user", "content": prompt},
+                                        {"role": "assistant", "content": assistant},
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+                        n_sft += 1
+                    if r["chosen"] and r["rejected"]:
+                        fdpo.write(
+                            json.dumps(
+                                {
+                                    "prompt": prompt,
+                                    "chosen": r["chosen"],
+                                    "rejected": r["rejected"],
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+                        n_dpo += 1
+                elif usage == "eval":
+                    ideal = _sft_target(r)
+                    if ideal:
+                        fev.write(
+                            json.dumps(
+                                {
+                                    "prompt_id": r["prompt_id"],
+                                    "prompt": prompt,
+                                    "ideal": ideal,
+                                    "category": r.get("category", ""),
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+                        n_eval += 1
 
-        em.metric("labels_exported", float(len(rows)))
-        em.artifact("sft_jsonl", sft_path, format="jsonl", row_count=len(rows))
-        em.artifact("dpo_jsonl", dpo_path, format="jsonl", row_count=len(rows))
-        em.log(f"wrote {len(rows)} rows to {sft_path.name} and {dpo_path.name}")
+        em.metric("labels_seen", float(len(rows)))
+        em.metric("sft_rows", float(n_sft))
+        em.metric("dpo_rows", float(n_dpo))
+        em.metric("eval_rows", float(n_eval))
+        em.artifact("sft_jsonl", sft_path, format="jsonl", row_count=n_sft)
+        em.artifact("dpo_jsonl", dpo_path, format="jsonl", row_count=n_dpo)
+        em.artifact("eval_jsonl", eval_path, format="jsonl", row_count=n_eval)
+        em.log(f"wrote sft={n_sft} dpo={n_dpo} eval={n_eval}")
 
     return 0
 

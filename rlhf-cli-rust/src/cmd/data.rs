@@ -391,23 +391,45 @@ fn import_labels(ctx: &Ctx, from: &Path, labeler: &str) -> Result<()> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if prompt_id.is_empty() || chosen.is_empty() || rejected.is_empty() {
+        let usage = row
+            .get("usage")
+            .and_then(|v| v.as_str())
+            .unwrap_or("training")
+            .to_string();
+        if prompt_id.is_empty() {
             continue;
         }
-        let chosen_resp: Option<String> = tx
-            .query_row(
+        // 'skip' rows are recorded so the labeler doesn't re-show them, but the
+        // pair-shaped fields aren't required.
+        if usage != "skip" && (chosen.is_empty() || rejected.is_empty()) {
+            continue;
+        }
+        let reason = row.get("reason").and_then(|v| v.as_str());
+        let category = row.get("category").and_then(|v| v.as_str());
+        let ideal_response = row.get("ideal_response").and_then(|v| match v {
+            serde_json::Value::String(s) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        });
+        let chosen_resp: Option<String> = if chosen.is_empty() {
+            None
+        } else {
+            tx.query_row(
                 "SELECT id FROM responses WHERE prompt_id=?1 AND text=?2 LIMIT 1",
                 (&prompt_id, &chosen),
                 |r| r.get(0),
             )
-            .ok();
-        let rejected_resp: Option<String> = tx
-            .query_row(
+            .ok()
+        };
+        let rejected_resp: Option<String> = if rejected.is_empty() {
+            None
+        } else {
+            tx.query_row(
                 "SELECT id FROM responses WHERE prompt_id=?1 AND text=?2 LIMIT 1",
                 (&prompt_id, &rejected),
                 |r| r.get(0),
             )
-            .ok();
+            .ok()
+        };
         if chosen_resp.is_some() {
             matched_chosen += 1;
         }
@@ -417,8 +439,10 @@ fn import_labels(ctx: &Ctx, from: &Path, labeler: &str) -> Result<()> {
         let id = ulid::Ulid::new().to_string();
         tx.execute(
             "INSERT INTO labels (id, prompt_id, prompt, chosen_text, rejected_text,
-                                 chosen_response_id, rejected_response_id, labeler, source_path, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                 chosen_response_id, rejected_response_id,
+                                 reason, category, ideal_response, usage,
+                                 labeler, source_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             (
                 &id,
                 &prompt_id,
@@ -427,6 +451,10 @@ fn import_labels(ctx: &Ctx, from: &Path, labeler: &str) -> Result<()> {
                 &rejected,
                 chosen_resp.as_deref(),
                 rejected_resp.as_deref(),
+                reason,
+                category,
+                ideal_response,
+                &usage,
                 labeler,
                 &src,
                 &now,
@@ -457,11 +485,29 @@ fn status(ctx: &Ctx) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
+    let mut usage_stmt = conn.prepare(
+        "SELECT usage, COUNT(*) FROM labels GROUP BY usage ORDER BY usage",
+    )?;
+    let usage_rows: Vec<(String, i64)> = usage_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let with_ideal: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM labels WHERE ideal_response IS NOT NULL AND ideal_response != ''",
+        [],
+        |r| r.get(0),
+    )?;
     println!("datasets               {datasets_n}");
     println!("responses              {responses_n}");
     println!("  prompts w/ ≥2 cands  {prompts_with_pairs}");
     println!("labels                 {labels_n}");
     println!("  fully matched        {labels_matched}");
+    println!("  with ideal_response  {with_ideal}");
+    if !usage_rows.is_empty() {
+        println!("  by usage:");
+        for (usage, n) in usage_rows {
+            println!("    {usage:<10}         {n}");
+        }
+    }
     Ok(())
 }
 
@@ -484,13 +530,15 @@ fn export(ctx: &Ctx, config: &Path, python: Option<PathBuf>, register_as: Option
     }
     if let Some(prefix) = register_as {
         let run_dir = ctx.root.join("artifacts/runs").join(&run_id);
-        let sft = run_dir.join("sft.jsonl");
-        let dpo = run_dir.join("dpo.jsonl");
-        if sft.exists() {
-            ingest(ctx, &sft, &format!("{prefix}-sft"), "v1", "sft", "labeled")?;
-        }
-        if dpo.exists() {
-            ingest(ctx, &dpo, &format!("{prefix}-dpo"), "v1", "pairwise", "labeled")?;
+        for (filename, suffix, schema) in [
+            ("sft.jsonl", "sft", "sft"),
+            ("dpo.jsonl", "dpo", "pairwise"),
+            ("eval.jsonl", "eval", "eval"),
+        ] {
+            let p = run_dir.join(filename);
+            if p.exists() && std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 0 {
+                ingest(ctx, &p, &format!("{prefix}-{suffix}"), "v1", schema, "labeled")?;
+            }
         }
     }
     Ok(())
