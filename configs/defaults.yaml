@@ -1,0 +1,15 @@
+# Global defaults — merged underneath every experiment config at launch.
+# Keep this file small; per-experiment configs override fields as needed.
+
+seed: 42
+
+# Worker resolution defaults.
+python:
+  venv: rlhf/.venv/bin/python   # used by the Rust CLI when --python is not passed
+
+# Eval defaults — overridden per experiment.
+eval:
+  mode: heuristic               # heuristic | rlhf_server
+  dataset: rlhf/data/eval.jsonl
+  server_url: http://127.0.0.1:8090
+  server_timeout_s: 2.0

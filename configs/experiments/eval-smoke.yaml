@@ -1,0 +1,11 @@
+# Smoke-test eval — heuristic only, no model server, no DB writes.
+# Runs against the existing rlhf/data/eval.jsonl (5 rows).
+kind: eval
+mode: heuristic
+dataset: rlhf/data/eval.jsonl
+seed: 42
+
+# Optional heuristic overrides — leave commented to use the worker defaults.
+# heuristic:
+#   product_ad: fal_kling_video
+#   social_reel: fal_fast_reel

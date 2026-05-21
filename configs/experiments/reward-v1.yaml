@@ -1,0 +1,11 @@
+kind: reward
+seed: 42
+
+# These keys are forwarded as RLHF_* env vars to rlhf/scripts/02_train_reward_model.py.
+# Omit to use the script's built-in defaults.
+prefs_path: rlhf/data/preferences_synthetic.jsonl
+epochs: 30
+learning_rate: 1.0e-3
+batch_size: 32
+beta: 0.5
+output_path: rlhf/models/reward_head.pkl

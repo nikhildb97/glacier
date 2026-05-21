@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "apps/router-rust",
-  "apps/worker-rust"
+  "apps/worker-rust",
+  "rlhf-cli-rust"
 ]
 resolver = "2"

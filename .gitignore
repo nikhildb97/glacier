@@ -24,3 +24,18 @@ coverage/
 # and the source pack lives at ~/glacier-rlhf-plugins/.
 .claude/
 plugins/
+
+# RLHF control-plane local state and run artifacts.
+state/glacier.db
+state/glacier.db-wal
+state/glacier.db-shm
+state/backups/
+artifacts/runs/
+artifacts/models/
+data/raw/
+data/labeled/
+data/splits/
+
+# Python bytecode caches.
+**/__pycache__/
+*.pyc

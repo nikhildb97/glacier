@@ -2,7 +2,8 @@ SHELL := /bin/zsh
 
 .PHONY: up down logs migrate migrate-local snapshots-local replay-local seed-history \
         rlhf-bootstrap rlhf-serve rlhf-online rlhf-eval \
-        cs-pipeline cs-generate cs-label cs-export cs-sft cs-dpo cs-eval cs-pairwise
+        cs-pipeline cs-generate cs-label cs-export cs-sft cs-dpo cs-eval cs-pairwise \
+        cli-build cli-init cli-smoke cli-worker cli-leaderboard cli-backup
 
 DATABASE_URL  ?= postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable
 WINDOW_HOURS  ?= 24
@@ -86,3 +87,31 @@ cs-label:
 
 cs-pairwise:
 	$(CS_PY) -m streamlit run $(CS_DIR)/scripts/pairwise_eval.py
+
+# ── Rust CLI (rlhf-cli-rust/) ────────────────────────────────────────────────
+# Single binary control plane: `rlhf data ingest`, `rlhf eval run`, `rlhf run list`...
+RLHF_CLI ?= target/debug/rlhf
+
+cli-build:
+	cargo build -p rlhf-cli-rust
+
+cli-init: cli-build
+	$(RLHF_CLI) init
+
+# End-to-end smoke test: builds the CLI, initializes state, runs the heuristic eval.
+cli-smoke: cli-init
+	$(RLHF_CLI) eval run --config configs/experiments/eval-smoke.yaml --show-report
+	$(RLHF_CLI) run list --last 5
+	$(RLHF_CLI) eval report --last 5
+	$(RLHF_CLI) report leaderboard --last 5
+
+# Long-lived job runner. Override LANE / PYTHON as needed.
+LANE ?= default
+cli-worker: cli-build
+	$(RLHF_CLI) worker --lane $(LANE)
+
+cli-leaderboard: cli-build
+	$(RLHF_CLI) report leaderboard --last 20
+
+cli-backup:
+	./scripts/backup.sh

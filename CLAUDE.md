@@ -9,6 +9,7 @@ This repo holds **three coexisting layers** in one tree:
 - **Phase 1 backend** — a video-generation orchestration platform: `apps/api-go` (Go, chi/pgx/go-redis), `apps/router-rust` (Rust Axum + sqlx), `apps/worker-rust` (Rust Axum + sqlx + Redis), Postgres + Redis. Real services, real DB, real queue.
 - **Phase 2 frontend** — `apps/web` (Next.js 16 + React 19 + TS, Vercel-deployable). A standalone VC demo with **no backend calls** — all routing logic runs client-side against static mock data.
 - **RLHF Python layer** — `rlhf/` (FastAPI + PyTorch, CPU-only) is a reward-model service the Rust router calls per `/route` decision to blend a learned `predicted_reward` into its bandit score. `rlhf/use_cases/customer_support/` is a separate end-to-end SFT + DPO pipeline for a small open LLM — unrelated to video routing, shares only the venv.
+- **RLHF control plane** — `rlhf-cli-rust/` is a Rust workspace member producing the `rlhf` binary; `rlhf/workers/` is the standardized Python worker layer it drives. SQLite at `state/glacier.db` is the single source of truth for runs/jobs/metrics; per-run artifacts live under `artifacts/runs/<ulid>/`. This is the local-first, $0-budget infra layer — see `docs/RLHF_CLI_DEMO.md` for the cold-start walk-through.
 
 Treat the layers as independent unless the user says otherwise. `AGENTS.md` is the source of truth for Phase 2 product focus and rules; the current product priority is the Phase 2 demo. Do not introduce backend dependencies, paid APIs, or real model calls into `apps/web`.
 
@@ -53,6 +54,28 @@ cd apps/web         && npm run dev   # :3000
 ```
 
 **Docker**: `make up` / `make migrate` / `make logs` / `make down`.
+
+**RLHF control plane** (Rust CLI + Python workers, SQLite-backed):
+
+```bash
+make cli-build          # builds target/debug/rlhf
+make cli-init           # creates state/glacier.db + artifacts/ tree
+make cli-smoke          # heuristic eval end-to-end (no heavy deps required)
+
+target/debug/rlhf data   { ingest | split | list | label }
+target/debug/rlhf train  { sft | dpo | reward }   --config <yaml>  [--queue --lane …]
+target/debug/rlhf eval   { run | report }
+target/debug/rlhf serve  { reward | online }       # uvicorn / online_update
+target/debug/rlhf run    { list | show | logs | cancel | gc }
+target/debug/rlhf model  { tag | list }
+target/debug/rlhf report { leaderboard | run }
+target/debug/rlhf worker --lane gpu0               # long-lived job runner
+./scripts/backup.sh                                # sqlite hot-copy + restic
+```
+
+The CLI is the *only* writer to SQLite. Python workers communicate by appending
+events to `<artifact_dir>/events.jsonl`; the CLI tails into `events` + `metrics`
+tables. See `docs/RLHF_CLI_DEMO.md` for the full walk-through.
 
 **RLHF reward-model service** (FastAPI on :8090, called by router-rust per `/route`):
 
@@ -114,3 +137,7 @@ cd apps/web && npm run build    # full Next build (Vercel parity)
 - **Drift windows are wall-clock 1h "recent" vs hours 1–2 ago "baseline"** over `routing_feedback`. Without recent feedback rows, drift will be near zero — seed history (`make seed-history`) before testing drift-driven exploration changes.
 - **rlhf server is optional at runtime**: if `:8090` is unreachable, the router falls back to its built-in reward-prediction adjustments. Don't add a hard dependency. The `rlhf-online` updater hot-reloads the FastAPI process via `POST /reload` — restarting the server manually drops the in-memory model state until the next reload.
 - **Two distinct RLHF projects, do not conflate**: `rlhf/` is the video-routing reward head (sentence-transformer + tiny MLP, DPO loss over model-choice preferences). `rlhf/use_cases/customer_support/` is an SFT + DPO fine-tune of a small open LLM over text replies — different data shape, different model, different goals.
+- **CLI/SQLite contract**: only `rlhf-cli-rust` writes to `state/glacier.db`. Python workers must not. They append JSON-per-line events to `<artifact_dir>/events.jsonl`; the Rust side tails them into `events` and `metrics` tables. Reserved event keys are `ts` and `kind` — payload keys may not collide.
+- **Training workers degrade gracefully**: `rlhf/workers/{sft,dpo,reward}.py` lazy-import `torch/transformers/trl/peft/datasets`. If those aren't in `rlhf/.venv`, the worker emits an `end` event with `status=skipped` and exits 0 — the run row resolves cleanly and the lifecycle is testable without the heavy install. Don't make these imports top-level.
+- **Run id is a ULID, never a UUID**: sortable, copy-pasteable, prefix-resolvable via `crate::cmd::run::resolve_id`. All `run show|logs|cancel|tag` commands accept short prefixes.
+- **`run gc` only deletes untagged runs** and their parents-of-tagged are also protected. To make a run survive gc, `rlhf model tag <run_id> <name>` — that's the only stable promotion mechanism.

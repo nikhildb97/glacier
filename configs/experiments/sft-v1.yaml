@@ -1,0 +1,19 @@
+kind: sft
+seed: 42
+
+base_model: Qwen/Qwen2.5-1.5B-Instruct
+dataset: rlhf/use_cases/customer_support/data/sft.jsonl
+
+max_length: 1024
+epochs: 3
+batch_size: 1
+grad_accum: 4
+learning_rate: 2.0e-4
+logging_steps: 5
+bf16: true
+
+lora:
+  r: 8
+  alpha: 16
+  dropout: 0.05
+  target_modules: [q_proj, v_proj]
