@@ -161,6 +161,24 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
     add_if_missing("jobs", "retries_used", "retries_used INTEGER NOT NULL DEFAULT 0")?;
     // runs: experiment provenance added in v0.5.
     add_if_missing("runs", "git_commit", "git_commit TEXT")?;
+    // models: registry workflow added in v0.6.
+    add_if_missing("models", "model_type", "model_type TEXT")?;
+    add_if_missing("models", "adapter_path", "adapter_path TEXT")?;
+    add_if_missing("models", "merged_path", "merged_path TEXT")?;
+    add_if_missing(
+        "models",
+        "approval_status",
+        "approval_status TEXT NOT NULL DEFAULT 'unreviewed'",
+    )?;
+    add_if_missing(
+        "models",
+        "deployment_status",
+        "deployment_status TEXT NOT NULL DEFAULT 'staged'",
+    )?;
+    add_if_missing("models", "rollback_parent", "rollback_parent TEXT")?;
+    add_if_missing("models", "approved_by", "approved_by TEXT")?;
+    add_if_missing("models", "approved_at", "approved_at TEXT")?;
+    add_if_missing("models", "deployed_at", "deployed_at TEXT")?;
     Ok(())
 }
 

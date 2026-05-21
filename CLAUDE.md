@@ -68,7 +68,7 @@ target/debug/rlhf train  { sft | dpo | reward }   --config <yaml>  [--queue --la
 target/debug/rlhf eval   { run | report }
 target/debug/rlhf serve  { reward | online }       # uvicorn / online_update
 target/debug/rlhf run    { list | show | logs | cancel | retry | resume | gc }
-target/debug/rlhf model  { tag | list }
+target/debug/rlhf model  { tag | list | show | approve | reject | deploy | rollback | retire }
 target/debug/rlhf report { leaderboard | run }
 target/debug/rlhf experiment { list | show | compare | summary | failures }
 target/debug/rlhf worker --lane gpu0               # long-lived job runner
@@ -162,3 +162,6 @@ cd apps/web && npm run build    # full Next build (Vercel parity)
 - **`runs.git_commit` is captured best-effort on `runs::create`** via `git rev-parse --short=12 HEAD` + a `-dirty` suffix when the working tree has uncommitted changes. None of this is fatal — if git isn't available or this isn't a checkout, the field stays NULL.
 - **Workers record failure examples via `em.failure(prompt, output, reason, **meta)`** (Python). These land as `kind='failure'` events in the `events` table; query via `rlhf experiment failures <run_id>`. The eval worker already calls `em.failure(...)` on every incorrect heuristic prediction.
 - **Data durability** (your "how to avoid losing results"): `scripts/backup.sh` does a SQLite `.backup` hot-copy into `state/backups/glacier_YYYYMMDD.db` (last 30 kept) and a `restic` snapshot of `artifacts/` + `data/` + `state/` when `RESTIC_REPOSITORY` is set. Wire into `launchd`/`cron` daily. The SQLite catalog + the run-scoped artifact dir is the unit of restore.
+- **Model registry is `models` table + `artifacts/models/` symlinks.** `rlhf model tag <run_id> <tag>` auto-populates `model_type` (from `runs.kind`), `adapter_path` (the run's `checkpoints/` dir), and the per-tag symlink. Default state: `approval_status='unreviewed'`, `deployment_status='staged'`. Workflow: `tag → approve → deploy`. `deploy` requires `approval_status='approved'` and atomically rotates `artifacts/models/active` to point at the new tag's checkpoints via `rename(2)` on a temp symlink — readers always see one consistent target. Previous active becomes `retired` and is recorded as `rollback_parent` on the new active; one-step `rlhf model rollback` reverses it. `model show <tag>` walks lineage via `runs.parent_run_id` and lists child eval scores.
+- **Approval / deployment state machines** (no other transitions allowed): `approval: unreviewed → approved | rejected`; `deployment: staged → active → retired`. `rlhf model deploy <tag>` and `rlhf model rollback` are the only commands that touch `deployment_status='active'`. Always exactly one or zero active rows.
+- **Python registers via subprocess shell-out**, not direct SQLite writes — `from rlhf.workers.registry import register_model, approve_model, deploy_model`. Resolves the binary via `$RLHF_CLI`, then `target/debug/rlhf`, then `target/release/rlhf`, then `$PATH`. Non-zero exits raise `RuntimeError` — workers should let those propagate, never swallow them.
