@@ -1,4 +1,6 @@
-# Local candidate generation via Ollama. No model libraries here — Ollama
-# manages the weights; this file only needs the HTTP client + a progress bar.
-httpx>=0.27,<1.0
-tqdm>=4.66,<5.0
+# Local pipeline for the customer-support use case. No model libraries —
+# Ollama manages weights for generation; trl/transformers live in a
+# separate env when we get to fine-tuning.
+httpx>=0.27,<1.0           # Ollama HTTP client (generation)
+tqdm>=4.66,<5.0            # progress bars
+streamlit>=1.36,<2.0       # local human-labeling UI
