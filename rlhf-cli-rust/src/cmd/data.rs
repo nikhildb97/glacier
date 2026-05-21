@@ -56,6 +56,34 @@ pub enum DataCmd {
         #[arg(long, default_value_t = 8501)]
         port: u16,
     },
+    /// Import a candidates JSONL into the `responses` table.
+    ImportResponses {
+        #[arg(long)]
+        from: PathBuf,
+        /// Tag every imported response with this source run id.
+        #[arg(long)]
+        source_run: Option<String>,
+    },
+    /// Import a labels JSONL into the `labels` table; resolves chosen/rejected to response ids when possible.
+    ImportLabels {
+        #[arg(long)]
+        from: PathBuf,
+        /// Free-form labeler tag stored on every row (default "human").
+        #[arg(long, default_value = "human")]
+        labeler: String,
+    },
+    /// Show counts in responses + labels.
+    Status,
+    /// Export labels into SFT (chat-template) and DPO (chosen/rejected) JSONL via the Python worker.
+    Export {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        python: Option<PathBuf>,
+        /// If set, register the produced files as datasets named <prefix>-sft and <prefix>-dpo.
+        #[arg(long)]
+        register_as: Option<String>,
+    },
 }
 
 pub fn dispatch(ctx: &Ctx, cmd: DataCmd) -> Result<()> {
@@ -80,6 +108,20 @@ pub fn dispatch(ctx: &Ctx, cmd: DataCmd) -> Result<()> {
             python,
             port,
         } => label(ctx, &candidates, &out, python, port),
+        DataCmd::ImportResponses { from, source_run } => {
+            let resolved = match source_run {
+                Some(id) => Some(crate::cmd::run::resolve_id(ctx, &id)?),
+                None => None,
+            };
+            import_responses(ctx, &from, resolved.as_deref())
+        }
+        DataCmd::ImportLabels { from, labeler } => import_labels(ctx, &from, &labeler),
+        DataCmd::Status => status(ctx),
+        DataCmd::Export {
+            config,
+            python,
+            register_as,
+        } => export(ctx, &config, python, register_as.as_deref()),
     }
 }
 
@@ -232,6 +274,225 @@ fn split(ctx: &Ctx, name: &str, version: &str, ratios: &str, seed: u64) -> Resul
         lines.len() - n_train - n_val,
         out_dir.display()
     );
+    Ok(())
+}
+
+fn import_responses(ctx: &Ctx, from: &Path, source_run: Option<&str>) -> Result<()> {
+    if !from.exists() {
+        return Err(anyhow!("file not found: {}", from.display()));
+    }
+    let mut conn = ctx.db()?;
+    let now = Utc::now().to_rfc3339();
+    let src = from.to_string_lossy().to_string();
+    let mut inserted = 0usize;
+    let mut skipped_dupes = 0usize;
+    let mut rows_seen = 0usize;
+    let tx = conn.transaction()?;
+    for line in BufReader::new(std::fs::File::open(from)?).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        rows_seen += 1;
+        let row: serde_json::Value = serde_json::from_str(&line)
+            .with_context(|| format!("invalid JSON on line {rows_seen}"))?;
+        let prompt_id = row
+            .get("prompt_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let prompt = row
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let cands = row.get("candidates").and_then(|v| v.as_array());
+        let Some(cands) = cands else {
+            continue;
+        };
+        for (i, c) in cands.iter().enumerate() {
+            let cand_id = c
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("c{i}"));
+            let text = c.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let model_id = c.get("model_id").and_then(|v| v.as_str());
+            let id = ulid::Ulid::new().to_string();
+            let res = tx.execute(
+                "INSERT INTO responses (id, prompt_id, prompt, candidate_id, text, model_id, source_path, source_run_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                (
+                    &id,
+                    &prompt_id,
+                    &prompt,
+                    &cand_id,
+                    &text,
+                    model_id,
+                    &src,
+                    source_run,
+                    &now,
+                ),
+            );
+            match res {
+                Ok(_) => inserted += 1,
+                Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
+                    skipped_dupes += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    tx.commit()?;
+    println!(
+        "imported {inserted} responses from {rows_seen} prompt rows  (skipped {skipped_dupes} duplicates)"
+    );
+    println!("  source: {}", from.display());
+    Ok(())
+}
+
+fn import_labels(ctx: &Ctx, from: &Path, labeler: &str) -> Result<()> {
+    if !from.exists() {
+        return Err(anyhow!("file not found: {}", from.display()));
+    }
+    let mut conn = ctx.db()?;
+    let now = Utc::now().to_rfc3339();
+    let src = from.to_string_lossy().to_string();
+    let mut inserted = 0usize;
+    let mut matched_chosen = 0usize;
+    let mut matched_rejected = 0usize;
+    let tx = conn.transaction()?;
+    for line in BufReader::new(std::fs::File::open(from)?).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row: serde_json::Value = serde_json::from_str(&line)?;
+        let prompt_id = row
+            .get("prompt_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let prompt = row
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let chosen = row
+            .get("chosen")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let rejected = row
+            .get("rejected")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if prompt_id.is_empty() || chosen.is_empty() || rejected.is_empty() {
+            continue;
+        }
+        let chosen_resp: Option<String> = tx
+            .query_row(
+                "SELECT id FROM responses WHERE prompt_id=?1 AND text=?2 LIMIT 1",
+                (&prompt_id, &chosen),
+                |r| r.get(0),
+            )
+            .ok();
+        let rejected_resp: Option<String> = tx
+            .query_row(
+                "SELECT id FROM responses WHERE prompt_id=?1 AND text=?2 LIMIT 1",
+                (&prompt_id, &rejected),
+                |r| r.get(0),
+            )
+            .ok();
+        if chosen_resp.is_some() {
+            matched_chosen += 1;
+        }
+        if rejected_resp.is_some() {
+            matched_rejected += 1;
+        }
+        let id = ulid::Ulid::new().to_string();
+        tx.execute(
+            "INSERT INTO labels (id, prompt_id, prompt, chosen_text, rejected_text,
+                                 chosen_response_id, rejected_response_id, labeler, source_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            (
+                &id,
+                &prompt_id,
+                &prompt,
+                &chosen,
+                &rejected,
+                chosen_resp.as_deref(),
+                rejected_resp.as_deref(),
+                labeler,
+                &src,
+                &now,
+            ),
+        )?;
+        inserted += 1;
+    }
+    tx.commit()?;
+    println!("imported {inserted} labels");
+    println!("  matched to responses:  chosen={matched_chosen}  rejected={matched_rejected}");
+    println!("  source: {}", from.display());
+    Ok(())
+}
+
+fn status(ctx: &Ctx) -> Result<()> {
+    let conn = ctx.db()?;
+    let datasets_n: i64 = conn.query_row("SELECT COUNT(*) FROM datasets", [], |r| r.get(0))?;
+    let responses_n: i64 = conn.query_row("SELECT COUNT(*) FROM responses", [], |r| r.get(0))?;
+    let labels_n: i64 = conn.query_row("SELECT COUNT(*) FROM labels", [], |r| r.get(0))?;
+    let labels_matched: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM labels WHERE chosen_response_id IS NOT NULL AND rejected_response_id IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let prompts_with_pairs: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT prompt_id) FROM responses
+         WHERE prompt_id IN (SELECT prompt_id FROM responses GROUP BY prompt_id HAVING COUNT(*) >= 2)",
+        [],
+        |r| r.get(0),
+    )?;
+    println!("datasets               {datasets_n}");
+    println!("responses              {responses_n}");
+    println!("  prompts w/ ≥2 cands  {prompts_with_pairs}");
+    println!("labels                 {labels_n}");
+    println!("  fully matched        {labels_matched}");
+    Ok(())
+}
+
+fn export(ctx: &Ctx, config: &Path, python: Option<PathBuf>, register_as: Option<&str>) -> Result<()> {
+    let (run_id, code) = launcher::launch(
+        ctx,
+        launcher::Spec {
+            kind: "export",
+            module: "rlhf.workers.export",
+            config,
+            python,
+            parent_run_id: None,
+            dataset_hash: None,
+            note: None,
+            extra_args: vec![],
+        },
+    )?;
+    if code != 0 {
+        return Err(anyhow!("export worker exited {code}"));
+    }
+    if let Some(prefix) = register_as {
+        let run_dir = ctx.root.join("artifacts/runs").join(&run_id);
+        let sft = run_dir.join("sft.jsonl");
+        let dpo = run_dir.join("dpo.jsonl");
+        if sft.exists() {
+            ingest(ctx, &sft, &format!("{prefix}-sft"), "v1", "sft", "labeled")?;
+        }
+        if dpo.exists() {
+            ingest(ctx, &dpo, &format!("{prefix}-dpo"), "v1", "pairwise", "labeled")?;
+        }
+    }
     Ok(())
 }
 

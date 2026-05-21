@@ -1,0 +1,14 @@
+kind: export
+
+# Read labels from the SQLite labels table (default). Use source: jsonl + labels_jsonl
+# to bypass the DB.
+source: db
+db_path: state/glacier.db
+
+# Optional SQL filter on the labels table (no semicolons). Examples:
+#   where: "labeler = 'human'"
+#   where: "created_at > '2026-05-20'"
+# limit: 1000
+
+sft_filename: sft.jsonl
+dpo_filename: dpo.jsonl

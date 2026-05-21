@@ -62,7 +62,8 @@ make cli-build          # builds target/debug/rlhf
 make cli-init           # creates state/glacier.db + artifacts/ tree
 make cli-smoke          # heuristic eval end-to-end (no heavy deps required)
 
-target/debug/rlhf data   { ingest | split | list | label }
+target/debug/rlhf data   { ingest | split | list | label | status
+                          | import-responses | import-labels | export }
 target/debug/rlhf train  { sft | dpo | reward }   --config <yaml>  [--queue --lane …]
 target/debug/rlhf eval   { run | report }
 target/debug/rlhf serve  { reward | online }       # uvicorn / online_update
@@ -141,3 +142,6 @@ cd apps/web && npm run build    # full Next build (Vercel parity)
 - **Training workers degrade gracefully**: `rlhf/workers/{sft,dpo,reward}.py` lazy-import `torch/transformers/trl/peft/datasets`. If those aren't in `rlhf/.venv`, the worker emits an `end` event with `status=skipped` and exits 0 — the run row resolves cleanly and the lifecycle is testable without the heavy install. Don't make these imports top-level.
 - **Run id is a ULID, never a UUID**: sortable, copy-pasteable, prefix-resolvable via `crate::cmd::run::resolve_id`. All `run show|logs|cancel|tag` commands accept short prefixes.
 - **`run gc` only deletes untagged runs** and their parents-of-tagged are also protected. To make a run survive gc, `rlhf model tag <run_id> <name>` — that's the only stable promotion mechanism.
+- **Responses + labels live in SQLite, not files.** `data import-responses` reads `{prompt_id, prompt, candidates:[{id, text, model_id?}]}` JSONL; `data import-labels` reads `{prompt_id, prompt, chosen, rejected}` and resolves chosen/rejected text → response ids by exact `(prompt_id, text)` match. Files become rows; queries use SQL. The Streamlit labeler still writes a JSONL — run `import-labels` after to make those queryable.
+- **Uniqueness on responses** is `(prompt_id, candidate_id, model_id)`. Re-importing the same candidates file is idempotent; duplicates are skipped (count printed).
+- **`data export` is the bridge from labels → training data.** It runs `workers/export.py` (no heavy deps), writes `sft.jsonl` (chat-template messages) and `dpo.jsonl` (prompt/chosen/rejected) into the run dir, and with `--register-as <prefix>` auto-registers them as `<prefix>-sft@v1` and `<prefix>-dpo@v1` datasets. Use `source: jsonl` in the export config to bypass SQLite and read a labels JSONL directly.

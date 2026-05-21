@@ -72,6 +72,38 @@ CREATE TABLE IF NOT EXISTS models (
     note            TEXT,
     FOREIGN KEY (run_id) REFERENCES runs(id)
 );
+
+CREATE TABLE IF NOT EXISTS responses (
+    id              TEXT PRIMARY KEY,        -- ULID
+    prompt_id       TEXT NOT NULL,
+    prompt          TEXT NOT NULL,
+    candidate_id    TEXT NOT NULL,           -- original candidate id within the source JSONL row
+    text            TEXT NOT NULL,
+    model_id        TEXT,                    -- e.g. "qwen2.5-1.5b-instruct@base", nullable
+    source_path     TEXT,                    -- file we imported it from
+    source_run_id   TEXT,                    -- generate run that produced it, if known
+    created_at      TEXT NOT NULL,
+    FOREIGN KEY (source_run_id) REFERENCES runs(id)
+);
+CREATE INDEX IF NOT EXISTS responses_prompt_idx ON responses(prompt_id);
+CREATE UNIQUE INDEX IF NOT EXISTS responses_pcid_idx
+    ON responses(prompt_id, candidate_id, COALESCE(model_id, ''));
+
+CREATE TABLE IF NOT EXISTS labels (
+    id                   TEXT PRIMARY KEY,   -- ULID
+    prompt_id            TEXT NOT NULL,
+    prompt               TEXT NOT NULL,
+    chosen_text          TEXT NOT NULL,
+    rejected_text        TEXT NOT NULL,
+    chosen_response_id   TEXT,               -- resolved by (prompt_id, text), nullable
+    rejected_response_id TEXT,
+    labeler              TEXT NOT NULL DEFAULT 'human',
+    source_path          TEXT,               -- file we imported it from
+    created_at           TEXT NOT NULL,
+    FOREIGN KEY (chosen_response_id)   REFERENCES responses(id),
+    FOREIGN KEY (rejected_response_id) REFERENCES responses(id)
+);
+CREATE INDEX IF NOT EXISTS labels_prompt_idx ON labels(prompt_id);
 "#;
 
 pub fn open(db_path: &Path) -> Result<Connection> {
