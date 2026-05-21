@@ -66,10 +66,10 @@ target/debug/rlhf data   { ingest | split | list | show | bump | label | status
                           | import-responses | import-labels | export }
 target/debug/rlhf train  { sft | dpo | reward }   --config <yaml>  [--queue --lane …]
 target/debug/rlhf eval   { run | report }
-target/debug/rlhf serve  { reward | online }       # uvicorn / online_update
+target/debug/rlhf serve  { reward | online | dashboard }  # uvicorn / online_update / streamlit
 target/debug/rlhf run    { list | show | logs | cancel | retry | resume | gc }
 target/debug/rlhf model  { tag | list | show | approve | reject | deploy | rollback | retire }
-target/debug/rlhf report { leaderboard | run }
+target/debug/rlhf report { leaderboard | run | html }
 target/debug/rlhf experiment { list | show | compare | summary | failures }
 target/debug/rlhf worker --lane gpu0               # long-lived job runner
 ./scripts/backup.sh                                # sqlite hot-copy + restic
@@ -165,3 +165,6 @@ cd apps/web && npm run build    # full Next build (Vercel parity)
 - **Model registry is `models` table + `artifacts/models/` symlinks.** `rlhf model tag <run_id> <tag>` auto-populates `model_type` (from `runs.kind`), `adapter_path` (the run's `checkpoints/` dir), and the per-tag symlink. Default state: `approval_status='unreviewed'`, `deployment_status='staged'`. Workflow: `tag → approve → deploy`. `deploy` requires `approval_status='approved'` and atomically rotates `artifacts/models/active` to point at the new tag's checkpoints via `rename(2)` on a temp symlink — readers always see one consistent target. Previous active becomes `retired` and is recorded as `rollback_parent` on the new active; one-step `rlhf model rollback` reverses it. `model show <tag>` walks lineage via `runs.parent_run_id` and lists child eval scores.
 - **Approval / deployment state machines** (no other transitions allowed): `approval: unreviewed → approved | rejected`; `deployment: staged → active → retired`. `rlhf model deploy <tag>` and `rlhf model rollback` are the only commands that touch `deployment_status='active'`. Always exactly one or zero active rows.
 - **Python registers via subprocess shell-out**, not direct SQLite writes — `from rlhf.workers.registry import register_model, approve_model, deploy_model`. Resolves the binary via `$RLHF_CLI`, then `target/debug/rlhf`, then `target/release/rlhf`, then `$PATH`. Non-zero exits raise `RuntimeError` — workers should let those propagate, never swallow them.
+- **Streamlit dashboard at `rlhf serve dashboard` (`:8502`)** — read-only view over `state/glacier.db`. Five pages in `rlhf/workers/dashboard.py`: Leaderboard (eval table + accuracy-over-time), Experiments (pick up to 4 training runs, diff hyperparams + plot metric trajectories), Failures (browse `kind='failure'` events filtered by category/use_case + bar chart), Models (registry view with active model highlighted), Compare runs (join two evals' step events on `eval_id`, surface improved / worsened / regression cases), Export (one-click markdown or HTML download via shell-out to `rlhf report`). The dashboard **never writes** — for state changes use the CLI.
+- **Metric-name conventions** the dashboard auto-renders: `holdout_accuracy`, `top1_hit_rate`, `policy_compliance`, `hallucination_score`, `win_rate`, `train_loss`, `eval_loss`. Future workers that emit any of these names get charted automatically — no dashboard change needed. Keep names lowercase + snake_case so the join on `metrics.name` is stable.
+- **HTML report export**: `rlhf report html --kind leaderboard --last N [--out path]` and `--kind run --id <id>` use `pulldown-cmark` to render the same markdown the `report` subcommand emits. Inline CSS, no JS, single file. The dashboard Export page just shells out to this command and surfaces a download button.
