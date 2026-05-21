@@ -22,6 +22,20 @@ pub enum RunCmd {
     },
     /// Request cancellation of a running job (SIGTERM via the daemon).
     Cancel { id: String },
+    /// Re-enqueue a copy of a run (same kind + config + lane). Manual retry path.
+    Retry {
+        id: String,
+        /// Override the parent's lane.
+        #[arg(long)]
+        lane: Option<String>,
+    },
+    /// Re-enqueue a sft/dpo run with --resume-from pointing at the parent's checkpoint dir.
+    /// Other run kinds are rejected (their workers don't honor resume).
+    Resume {
+        id: String,
+        #[arg(long)]
+        lane: Option<String>,
+    },
     /// Delete artifact dirs for finished, untagged runs older than --older-than days.
     Gc {
         #[arg(long, default_value_t = 14)]
@@ -38,8 +52,96 @@ pub fn dispatch(ctx: &Ctx, cmd: RunCmd) -> Result<()> {
         RunCmd::Show { id } => show(ctx, &id),
         RunCmd::Logs { id, follow } => logs(ctx, &id, follow),
         RunCmd::Cancel { id } => cancel(ctx, &id),
+        RunCmd::Retry { id, lane } => retry(ctx, &id, lane.as_deref(), false),
+        RunCmd::Resume { id, lane } => retry(ctx, &id, lane.as_deref(), true),
         RunCmd::Gc { older_than, dry_run } => gc(ctx, older_than, dry_run),
     }
+}
+
+fn retry(ctx: &Ctx, id_in: &str, lane_override: Option<&str>, resume: bool) -> Result<()> {
+    let parent_id = resolve_id(ctx, id_in)?;
+    let conn = ctx.db()?;
+    let kind: String = conn.query_row("SELECT kind FROM runs WHERE id=?1", [&parent_id], |r| r.get(0))?;
+    if resume && !matches!(kind.as_str(), "sft" | "dpo") {
+        return Err(anyhow!(
+            "resume is only meaningful for sft/dpo runs; got kind={kind}. Use `run retry` instead."
+        ));
+    }
+    let mut spec = crate::runs::read_enqueue_spec(&conn, &parent_id)?;
+    if resume {
+        let parent_ckpt = ctx
+            .root
+            .join("artifacts/runs")
+            .join(&parent_id)
+            .join("checkpoints");
+        if !parent_ckpt.exists() {
+            return Err(anyhow!(
+                "parent checkpoint dir missing: {}",
+                parent_ckpt.display()
+            ));
+        }
+        // Drop any pre-existing --resume-from from the spec, then append a fresh one.
+        let mut filtered: Vec<String> = Vec::new();
+        let mut skip_next = false;
+        for arg in spec.extra_args.drain(..) {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if arg == "--resume-from" {
+                skip_next = true;
+                continue;
+            }
+            filtered.push(arg);
+        }
+        filtered.push("--resume-from".into());
+        filtered.push(parent_ckpt.to_string_lossy().to_string());
+        spec.extra_args = filtered;
+    }
+    // Snapshot a new run that inherits the (possibly-mutated) spec.
+    let note = if resume { "resume of" } else { "retry of" };
+    let new_id = enqueue_inherited(ctx, &conn, &parent_id, lane_override, spec, note)?;
+    println!("{} {parent_id} -> new run {new_id}", if resume { "resume" } else { "retry" });
+    Ok(())
+}
+
+fn enqueue_inherited(
+    ctx: &Ctx,
+    conn: &rusqlite::Connection,
+    parent_id: &str,
+    lane_override: Option<&str>,
+    mut spec: crate::runs::EnqueueSpec,
+    note_prefix: &str,
+) -> Result<String> {
+    let (parent_lane, max_retries, retries_used): (String, i64, i64) = conn.query_row(
+        "SELECT lane, max_retries, retries_used FROM jobs WHERE id=?1",
+        [parent_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let lane = lane_override.unwrap_or(&parent_lane);
+    let parent_config = std::path::PathBuf::from(&spec.config_snapshot);
+    let new = crate::runs::create(
+        conn,
+        &ctx.root,
+        crate::runs::NewRun {
+            kind: &spec.kind,
+            config_source: &parent_config,
+            parent_run_id: Some(parent_id),
+            dataset_hash: None,
+            note: Some(&format!("{note_prefix} {parent_id}")),
+        },
+    )?;
+    spec.config_snapshot = new.config_snapshot.to_string_lossy().to_string();
+    spec.artifact_dir = new.artifact_dir.to_string_lossy().to_string();
+    spec.events_path = new.events_path.to_string_lossy().to_string();
+    spec.parent_run_id = Some(parent_id.to_string());
+    crate::runs::enqueue(conn, &new.id, lane, &spec, max_retries as u32)?;
+    // Carry over retries_used so the daemon respects the same budget.
+    conn.execute(
+        "UPDATE jobs SET retries_used=?1 WHERE id=?2",
+        (retries_used, &new.id),
+    )?;
+    Ok(new.id)
 }
 
 fn cancel(ctx: &Ctx, id_in: &str) -> Result<()> {

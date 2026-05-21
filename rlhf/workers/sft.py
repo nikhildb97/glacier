@@ -29,12 +29,25 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import argparse
+
 from rlhf.workers.common import (
     WorkerArgs,
     load_config,
     seed_all,
     worker_lifecycle,
 )
+
+
+def _parse_extra(argv: list[str] | None = None) -> dict[str, str | None]:
+    """Parse worker-specific extras the CLI may pass after the common args."""
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--run-id")
+    p.add_argument("--config")
+    p.add_argument("--artifact-dir")
+    p.add_argument("--resume-from", default=None, type=str)
+    a, _ = p.parse_known_args(argv)
+    return {"resume_from": a.resume_from}
 
 
 def _import_or_skip(em) -> tuple[Any, Any, Any, Any, Any] | None:
@@ -56,11 +69,12 @@ def _import_or_skip(em) -> tuple[Any, Any, Any, Any, Any] | None:
 
 def main() -> int:
     args = WorkerArgs.parse()
+    extras = _parse_extra()
     cfg = load_config(args.config_path)
     seed_all(int(cfg.get("seed", 42)))
 
     with worker_lifecycle(args, kind="sft") as em:
-        em.log(f"config={cfg}")
+        em.log(f"config={cfg}  resume_from={extras['resume_from']}")
         imports = _import_or_skip(em)
         if imports is None:
             return 0  # graceful no-op; status logged
@@ -134,8 +148,13 @@ def main() -> int:
             processing_class=tok,
             callbacks=[_EmCb()],
         )
-        em.log("training")
-        trainer.train()
+        resume_from = extras["resume_from"]
+        if resume_from and Path(resume_from).exists():
+            em.log(f"resuming from checkpoint dir: {resume_from}")
+            trainer.train(resume_from_checkpoint=resume_from)
+        else:
+            em.log("training (fresh)")
+            trainer.train()
         em.log(f"saving adapter -> {out_dir}")
         trainer.save_model(str(out_dir))
         em.artifact("adapter", out_dir, format="peft")

@@ -19,6 +19,14 @@ pub enum EvalCmd {
         /// Print eval.json at the end.
         #[arg(long, default_value_t = false)]
         show_report: bool,
+        /// Enqueue for `rlhf worker --lane …` instead of running inline.
+        #[arg(long, default_value_t = false)]
+        queue: bool,
+        #[arg(long, default_value = "default")]
+        lane: String,
+        /// Daemon auto-retries up to N times on non-zero exit. Only effective with --queue.
+        #[arg(long, default_value_t = 0)]
+        max_retries: u32,
     },
     /// Render eval leaderboard from runs/metrics tables.
     Report {
@@ -34,35 +42,45 @@ pub fn dispatch(ctx: &Ctx, cmd: EvalCmd) -> Result<()> {
             python,
             parent,
             show_report,
-        } => run(ctx, &config, python, parent.as_deref(), show_report),
+            queue,
+            lane,
+            max_retries,
+        } => run(ctx, &config, python, parent.as_deref(), show_report, queue, &lane, max_retries),
         EvalCmd::Report { last } => report(ctx, last),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     ctx: &Ctx,
     config: &std::path::Path,
     python: Option<PathBuf>,
     parent: Option<&str>,
     show_report: bool,
+    queue: bool,
+    lane: &str,
+    max_retries: u32,
 ) -> Result<()> {
     let parent_resolved = match parent {
         Some(p) => Some(crate::cmd::run::resolve_id(ctx, p)?),
         None => None,
     };
-    let (run_id, _code) = launcher::launch(
-        ctx,
-        launcher::Spec {
-            kind: "eval",
-            module: "rlhf.workers.eval",
-            config,
-            python,
-            parent_run_id: parent_resolved.as_deref(),
-            dataset_hash: None,
-            note: None,
-            extra_args: vec![],
-        },
-    )?;
+    let spec = launcher::Spec {
+        kind: "eval",
+        module: "rlhf.workers.eval",
+        config,
+        python,
+        parent_run_id: parent_resolved.as_deref(),
+        dataset_hash: None,
+        note: None,
+        extra_args: vec![],
+    };
+    if queue {
+        let id = launcher::enqueue_with_retries(ctx, spec, lane, max_retries)?;
+        println!("queued eval run {id} on lane {lane}  max_retries={max_retries}");
+        return Ok(());
+    }
+    let (run_id, _code) = launcher::launch(ctx, spec)?;
     if show_report {
         let report_path = ctx
             .root

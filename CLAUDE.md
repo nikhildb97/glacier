@@ -67,7 +67,7 @@ target/debug/rlhf data   { ingest | split | list | show | bump | label | status
 target/debug/rlhf train  { sft | dpo | reward }   --config <yaml>  [--queue --lane …]
 target/debug/rlhf eval   { run | report }
 target/debug/rlhf serve  { reward | online }       # uvicorn / online_update
-target/debug/rlhf run    { list | show | logs | cancel | gc }
+target/debug/rlhf run    { list | show | logs | cancel | retry | resume | gc }
 target/debug/rlhf model  { tag | list }
 target/debug/rlhf report { leaderboard | run }
 target/debug/rlhf worker --lane gpu0               # long-lived job runner
@@ -153,3 +153,7 @@ cd apps/web && npm run build    # full Next build (Vercel parity)
 - **`data split` registers train/val/test as datasets** with `split` populated and `parent_name`/`parent_version` pointing back at the source. Files stay in `data/splits/<name>-<version>/{train,val,test}.jsonl`; the registry rows point at those paths in-place (no copy).
 - **`data show <name> [--version v]`** walks the lineage chain upward (up to 10 hops). `data bump <name>` prints the next `vN+1` for that name without modifying anything — pipe into `--version $(rlhf data bump foo)`.
 - **Python workers read the registry via `rlhf/workers/datasets.py`.** `open_dataset(name_or_spec, version=None, verify_hash=True)` returns `list[dict]`; `lookup(...)` returns a `DatasetInfo` dataclass with path/sha/parent/split/source/notes. The Rust ingest and the Python hash use the same line-by-line + trailing `\n` convention, so `verify_hash=True` catches files that drifted under the registry.
+- **Job state machine**: `queued → running → done|failed|cancelled`. Auto-retry from the daemon re-enqueues as a *new* run (status=queued) linked via `parent_run_id`, so the chain is always visible in `run show` and the leaderboard. `--max-retries N` on `train sft|dpo|reward --queue` and `eval run --queue` controls the retry budget; foreground (`--queue` absent) ignores it.
+- **`rlhf run retry <id>` clones a run** (kind + config + spec + lane) and enqueues the new attempt with `parent_run_id` pointing back. `rlhf run resume <id>` does the same but only for `sft`/`dpo` (rejects others) — it appends `--resume-from <parent>/checkpoints` to the worker's args, replacing any pre-existing value. SFT/DPO workers pass this to `trainer.train(resume_from_checkpoint=…)`.
+- **Reaper** runs on every `rlhf worker --lane <name>` poll: `running` jobs whose `last_heartbeat` is older than `--stale-after-seconds` (default 60) get marked `failed` with `note='REAPED: stale heartbeat'`. Catches daemon crashes that left jobs orphaned. Pass `--stale-after-seconds 0` to disable for tests.
+- **Upgrade path beyond SQLite**: the queue is one transactional SELECT/UPDATE on `jobs` (`claim → run → reap`) and one heartbeat write per poll. If/when concurrency outgrows SQLite (≥ 2 daemons hammering, or jobs spanning machines), the swap is: replace `runs::enqueue` + `launcher::run_one_queued` with a Redis stream (RPOPLPUSH + heartbeat key) or Celery/Ray. Worker-script contract stays identical (`python -m rlhf.workers.<task> --run-id … --config … --artifact-dir … [extra …]`), so workers don't need to change.

@@ -1,0 +1,7 @@
+# Deliberate failure: dataset path does not exist. Used to exercise the
+# worker daemon's auto-retry path. The eval worker will fail to read the
+# dataset and exit non-zero.
+kind: eval
+mode: heuristic
+dataset: rlhf/data/_does_not_exist.jsonl
+seed: 42

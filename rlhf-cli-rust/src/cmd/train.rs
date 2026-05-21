@@ -20,6 +20,9 @@ pub enum TrainCmd {
         queue: bool,
         #[arg(long, default_value = "default")]
         lane: String,
+        /// Worker daemon auto-retries up to N times on non-zero exit. Only effective with --queue.
+        #[arg(long, default_value_t = 0)]
+        max_retries: u32,
     },
     /// Preference fine-tune (TRL DPOTrainer + PEFT LoRA) — links to a parent SFT run.
     Dpo {
@@ -36,6 +39,8 @@ pub enum TrainCmd {
         queue: bool,
         #[arg(long, default_value = "default")]
         lane: String,
+        #[arg(long, default_value_t = 0)]
+        max_retries: u32,
     },
     /// Reward-model head trainer (sentence-transformer + tiny MLP, DPO-style loss).
     Reward {
@@ -49,6 +54,8 @@ pub enum TrainCmd {
         queue: bool,
         #[arg(long, default_value = "default")]
         lane: String,
+        #[arg(long, default_value_t = 0)]
+        max_retries: u32,
     },
 }
 
@@ -60,6 +67,7 @@ pub fn dispatch(ctx: &Ctx, cmd: TrainCmd) -> Result<()> {
             note,
             queue,
             lane,
+            max_retries,
         } => fire(
             ctx,
             "sft",
@@ -71,6 +79,7 @@ pub fn dispatch(ctx: &Ctx, cmd: TrainCmd) -> Result<()> {
             vec![],
             queue,
             &lane,
+            max_retries,
         ),
         TrainCmd::Dpo {
             config,
@@ -79,6 +88,7 @@ pub fn dispatch(ctx: &Ctx, cmd: TrainCmd) -> Result<()> {
             note,
             queue,
             lane,
+            max_retries,
         } => {
             let (parent_id, extra_args) = match from_sft {
                 Some(id_in) => {
@@ -107,6 +117,7 @@ pub fn dispatch(ctx: &Ctx, cmd: TrainCmd) -> Result<()> {
                 extra_args,
                 queue,
                 &lane,
+                max_retries,
             )
         }
         TrainCmd::Reward {
@@ -115,6 +126,7 @@ pub fn dispatch(ctx: &Ctx, cmd: TrainCmd) -> Result<()> {
             note,
             queue,
             lane,
+            max_retries,
         } => fire(
             ctx,
             "reward",
@@ -126,6 +138,7 @@ pub fn dispatch(ctx: &Ctx, cmd: TrainCmd) -> Result<()> {
             vec![],
             queue,
             &lane,
+            max_retries,
         ),
     }
 }
@@ -142,6 +155,7 @@ fn fire(
     extra_args: Vec<String>,
     queue: bool,
     lane: &str,
+    max_retries: u32,
 ) -> Result<()> {
     let spec = launcher::Spec {
         kind,
@@ -154,9 +168,14 @@ fn fire(
         extra_args,
     };
     if queue {
-        let id = launcher::enqueue(ctx, spec, lane)?;
-        println!("queued run {id} on lane {lane}");
+        let id = launcher::enqueue_with_retries(ctx, spec, lane, max_retries)?;
+        println!(
+            "queued run {id} on lane {lane}  max_retries={max_retries}"
+        );
     } else {
+        if max_retries > 0 {
+            println!("--max-retries is only effective with --queue; ignoring for foreground run");
+        }
         launcher::launch(ctx, spec)?;
     }
     Ok(())

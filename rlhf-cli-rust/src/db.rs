@@ -146,6 +146,9 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
         "schema_version TEXT NOT NULL DEFAULT '1.0'",
     )?;
     add_if_missing("datasets", "split", "split TEXT")?;
+    // jobs: retry budget added in v0.4.
+    add_if_missing("jobs", "max_retries", "max_retries INTEGER NOT NULL DEFAULT 0")?;
+    add_if_missing("jobs", "retries_used", "retries_used INTEGER NOT NULL DEFAULT 0")?;
     Ok(())
 }
 

@@ -79,14 +79,20 @@ pub struct EnqueueSpec {
 }
 
 /// Insert a jobs row that links the run to a lane and stores the worker spec.
-pub fn enqueue(conn: &Connection, run_id: &str, lane: &str, spec: &EnqueueSpec) -> Result<()> {
+pub fn enqueue(
+    conn: &Connection,
+    run_id: &str,
+    lane: &str,
+    spec: &EnqueueSpec,
+    max_retries: u32,
+) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     let spec_json = serde_json::to_string(spec)?;
     conn.execute(
-        "INSERT INTO jobs (id, lane, pid, last_heartbeat, cancel_requested)
-         VALUES (?1, ?2, NULL, NULL, 0)
-         ON CONFLICT(id) DO UPDATE SET lane=excluded.lane",
-        (run_id, lane),
+        "INSERT INTO jobs (id, lane, pid, last_heartbeat, cancel_requested, max_retries, retries_used)
+         VALUES (?1, ?2, NULL, NULL, 0, ?3, 0)
+         ON CONFLICT(id) DO UPDATE SET lane=excluded.lane, max_retries=excluded.max_retries",
+        (run_id, lane, max_retries as i64),
     )?;
     // Stash the worker spec in the run note so the worker daemon can spawn it.
     conn.execute(
@@ -94,6 +100,65 @@ pub fn enqueue(conn: &Connection, run_id: &str, lane: &str, spec: &EnqueueSpec) 
         (format!("\nSPEC: {spec_json}\n@{now}"), run_id),
     )?;
     Ok(())
+}
+
+/// Create a fresh run that inherits a failed parent's worker spec, link it as
+/// parent_run_id=<parent>, and enqueue it on the parent's lane with retries_used
+/// = parent.retries_used + 1.
+pub fn enqueue_retry(
+    conn: &Connection,
+    root: &Path,
+    parent_id: &str,
+    note_prefix: &str,
+) -> Result<String> {
+    let (parent_lane, max_retries, retries_used): (String, i64, i64) = conn.query_row(
+        "SELECT lane, max_retries, retries_used FROM jobs WHERE id=?1",
+        [parent_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let parent_kind: String = conn.query_row(
+        "SELECT kind FROM runs WHERE id=?1",
+        [parent_id],
+        |r| r.get(0),
+    )?;
+    let mut spec = read_enqueue_spec(conn, parent_id)?;
+    // The original config snapshot lives inside the parent's artifact dir; we
+    // need to snapshot it again for the new run so paths are self-contained.
+    let parent_config = std::path::PathBuf::from(&spec.config_snapshot);
+    let new = create(
+        conn,
+        root,
+        NewRun {
+            kind: &parent_kind,
+            config_source: &parent_config,
+            parent_run_id: Some(parent_id),
+            dataset_hash: None,
+            note: Some(&format!("{note_prefix} {parent_id}")),
+        },
+    )?;
+    // Re-target the spec at the new run dir.
+    spec.config_snapshot = new.config_snapshot.to_string_lossy().to_string();
+    spec.artifact_dir = new.artifact_dir.to_string_lossy().to_string();
+    spec.events_path = new.events_path.to_string_lossy().to_string();
+    spec.parent_run_id = Some(parent_id.to_string());
+
+    let spec_json = serde_json::to_string(&spec)?;
+    conn.execute(
+        "INSERT INTO jobs (id, lane, pid, last_heartbeat, cancel_requested, max_retries, retries_used)
+         VALUES (?1, ?2, NULL, NULL, 0, ?3, ?4)",
+        (
+            &new.id,
+            &parent_lane,
+            max_retries,
+            retries_used + 1,
+        ),
+    )?;
+    let stamp = Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE runs SET note=COALESCE(note, '') || ?1 WHERE id=?2",
+        (format!("\nSPEC: {spec_json}\n@{stamp}"), &new.id),
+    )?;
+    Ok(new.id)
 }
 
 /// Pull the most recent embedded SPEC: line from a run's note.

@@ -34,15 +34,16 @@ from rlhf.workers.common import (
 )
 
 
-def _parse_extra(argv: list[str] | None = None) -> dict[str, str]:
+def _parse_extra(argv: list[str] | None = None) -> dict[str, str | None]:
     """Parse worker-specific extras the CLI may pass after the common args."""
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--run-id")
     p.add_argument("--config")
     p.add_argument("--artifact-dir")
     p.add_argument("--parent-adapter", default=None, type=str)
+    p.add_argument("--resume-from", default=None, type=str)
     a, _ = p.parse_known_args(argv)
-    return {"parent_adapter": a.parent_adapter}
+    return {"parent_adapter": a.parent_adapter, "resume_from": a.resume_from}
 
 
 def _import_or_skip(em):
@@ -156,8 +157,13 @@ def main() -> int:
             processing_class=tok,
             callbacks=[_EmCb()],
         )
-        em.log("training (DPO)")
-        trainer.train()
+        resume_from = extras["resume_from"]
+        if resume_from and Path(resume_from).exists():
+            em.log(f"resuming DPO from checkpoint dir: {resume_from}")
+            trainer.train(resume_from_checkpoint=resume_from)
+        else:
+            em.log("training (DPO, fresh)")
+            trainer.train()
         em.log(f"saving DPO adapter -> {out_dir}")
         trainer.save_model(str(out_dir))
         em.artifact("adapter", out_dir, format="peft", parent=parent_adapter or "")
