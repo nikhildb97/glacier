@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+
+# Trained adapters and any cached model weights — multi-GB, regenerable.
+models/
+
+# Generated / derived data (regenerable). Hand-curated labels can be
+# force-added with `git add -f data/preference_labels.jsonl` once stable.
+data/model_responses.jsonl
+data/preference_labels.jsonl
+data/preference_pairs.jsonl
+data/edited_ideals.jsonl
+data/sft_examples.jsonl
+data/raw_prompts.jsonl
