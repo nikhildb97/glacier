@@ -19,3 +19,8 @@ node_modules/
 .cache/
 coverage/
 .vercel
+
+# Local Claude Code installs — agents/skills live in ~/.claude/
+# and the source pack lives at ~/glacier-rlhf-plugins/.
+.claude/
+plugins/
