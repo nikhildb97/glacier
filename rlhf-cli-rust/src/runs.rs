@@ -30,9 +30,10 @@ pub fn create(conn: &Connection, root: &Path, new: NewRun) -> Result<Created> {
     let events_path = artifact_dir.join("events.jsonl");
     std::fs::File::create(&events_path)?;
     let now = Utc::now().to_rfc3339();
+    let git_commit = current_git_commit(root);
     conn.execute(
-        "INSERT INTO runs (id, kind, status, config_path, artifact_dir, parent_run_id, dataset_hash, started_at, note)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO runs (id, kind, status, config_path, artifact_dir, parent_run_id, dataset_hash, started_at, note, git_commit)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         (
             &id,
             new.kind,
@@ -42,14 +43,127 @@ pub fn create(conn: &Connection, root: &Path, new: NewRun) -> Result<Created> {
             new.dataset_hash,
             &now,
             new.note,
+            git_commit.as_deref(),
         ),
     )?;
+    // Best-effort: flatten the snapshotted YAML into the hyperparams table so
+    // future experiment queries can compare runs by base_model / lr / lora.r
+    // without re-parsing files.
+    let _ = persist_hyperparams(conn, &id, &config_snapshot);
     Ok(Created {
         id,
         artifact_dir,
         config_snapshot,
         events_path,
     })
+}
+
+/// Capture the current git HEAD (short SHA + dirty flag if applicable).
+/// Returns None when not in a git checkout or git isn't on PATH.
+fn current_git_commit(root: &Path) -> Option<String> {
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !head.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8(head.stdout).ok()?.trim().to_string();
+    if sha.is_empty() {
+        return None;
+    }
+    let dirty = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .map(|o| !o.stdout.is_empty())
+        .unwrap_or(false);
+    Some(if dirty { format!("{sha}-dirty") } else { sha })
+}
+
+/// Flatten a YAML config into `hyperparams` rows keyed by dot-notation.
+fn persist_hyperparams(conn: &Connection, run_id: &str, config_path: &Path) -> Result<()> {
+    let txt = std::fs::read_to_string(config_path)?;
+    let yaml: serde_yaml::Value = match serde_yaml::from_str(&txt) {
+        Ok(v) => v,
+        Err(_) => return Ok(()), // bad YAML — leave hyperparams empty
+    };
+    let mut rows: Vec<(String, String)> = Vec::new();
+    flatten_yaml("", &yaml, &mut rows);
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "INSERT OR REPLACE INTO hyperparams (run_id, key, value) VALUES (?1, ?2, ?3)",
+    )?;
+    for (k, v) in rows {
+        stmt.execute((run_id, k, v))?;
+    }
+    Ok(())
+}
+
+fn flatten_yaml(prefix: &str, v: &serde_yaml::Value, out: &mut Vec<(String, String)>) {
+    let push = |out: &mut Vec<(String, String)>, k: &str, val: String| {
+        out.push((k.to_string(), val));
+    };
+    match v {
+        serde_yaml::Value::Null => {}
+        serde_yaml::Value::Bool(b) => push(out, prefix, b.to_string()),
+        serde_yaml::Value::Number(n) => push(out, prefix, n.to_string()),
+        serde_yaml::Value::String(s) => push(out, prefix, s.clone()),
+        serde_yaml::Value::Sequence(seq) => {
+            // Persist short sequences inline (e.g. target_modules); skip long ones.
+            let all_scalar = seq.iter().all(|x| {
+                matches!(
+                    x,
+                    serde_yaml::Value::Null
+                        | serde_yaml::Value::Bool(_)
+                        | serde_yaml::Value::Number(_)
+                        | serde_yaml::Value::String(_)
+                )
+            });
+            if seq.len() <= 16 && all_scalar {
+                let joined = seq
+                    .iter()
+                    .map(|x| match x {
+                        serde_yaml::Value::String(s) => s.clone(),
+                        serde_yaml::Value::Bool(b) => b.to_string(),
+                        serde_yaml::Value::Number(n) => n.to_string(),
+                        serde_yaml::Value::Null => "null".into(),
+                        _ => "?".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                push(out, prefix, format!("[{joined}]"));
+            } else {
+                for (i, item) in seq.iter().enumerate() {
+                    let key = if prefix.is_empty() {
+                        i.to_string()
+                    } else {
+                        format!("{prefix}.{i}")
+                    };
+                    flatten_yaml(&key, item, out);
+                }
+            }
+        }
+        serde_yaml::Value::Mapping(map) => {
+            for (k, val) in map {
+                let key_str = match k {
+                    serde_yaml::Value::String(s) => s.clone(),
+                    other => format!("{other:?}"),
+                };
+                let full = if prefix.is_empty() {
+                    key_str
+                } else {
+                    format!("{prefix}.{key_str}")
+                };
+                flatten_yaml(&full, val, out);
+            }
+        }
+        serde_yaml::Value::Tagged(tagged) => flatten_yaml(prefix, &tagged.value, out),
+    }
 }
 
 pub fn set_status(conn: &Connection, id: &str, status: &str) -> Result<()> {

@@ -132,6 +132,14 @@ def main() -> int:
                 predicted=pred,
                 correct=bool(correct),
             )
+            if not correct:
+                em.failure(
+                    prompt=row.get("prompt", ""),
+                    output=pred,
+                    reason=f"intended={intended} but model picked {pred}",
+                    eval_id=row.get("eval_id"),
+                    use_case=uc,
+                )
 
         if not results:
             em.log("no eval rows — exiting", level="warn")

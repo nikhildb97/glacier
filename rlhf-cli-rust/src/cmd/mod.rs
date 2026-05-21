@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 pub mod data;
 pub mod eval;
+pub mod experiment;
 pub mod init;
 pub mod model;
 pub mod report;

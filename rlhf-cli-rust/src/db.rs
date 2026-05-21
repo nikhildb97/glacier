@@ -89,6 +89,16 @@ CREATE INDEX IF NOT EXISTS responses_prompt_idx ON responses(prompt_id);
 CREATE UNIQUE INDEX IF NOT EXISTS responses_pcid_idx
     ON responses(prompt_id, candidate_id, COALESCE(model_id, ''));
 
+CREATE TABLE IF NOT EXISTS hyperparams (
+    run_id          TEXT NOT NULL,
+    key             TEXT NOT NULL,            -- dot-notation for nested keys, e.g. "lora.r"
+    value           TEXT NOT NULL,            -- stringified leaf value; cast at read time
+    PRIMARY KEY (run_id, key),
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS hyperparams_run_idx ON hyperparams(run_id);
+CREATE INDEX IF NOT EXISTS hyperparams_key_idx ON hyperparams(key);
+
 CREATE TABLE IF NOT EXISTS labels (
     id                   TEXT PRIMARY KEY,   -- ULID
     prompt_id            TEXT NOT NULL,
@@ -149,6 +159,8 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
     // jobs: retry budget added in v0.4.
     add_if_missing("jobs", "max_retries", "max_retries INTEGER NOT NULL DEFAULT 0")?;
     add_if_missing("jobs", "retries_used", "retries_used INTEGER NOT NULL DEFAULT 0")?;
+    // runs: experiment provenance added in v0.5.
+    add_if_missing("runs", "git_commit", "git_commit TEXT")?;
     Ok(())
 }
 

@@ -58,6 +58,11 @@ enum Cmd {
         #[command(subcommand)]
         sub: cmd::report::ReportCmd,
     },
+    /// Experiment tracking: list, show, compare, summary, failures.
+    Experiment {
+        #[command(subcommand)]
+        sub: cmd::experiment::ExperimentCmd,
+    },
     /// Long-lived job runner — claims queued jobs from a lane and spawns workers.
     Worker(cmd::worker::WorkerCmd),
     /// Initialize state/glacier.db and the artifacts/ tree.
@@ -86,6 +91,7 @@ fn main() -> Result<()> {
         Cmd::Serve { sub } => cmd::serve::dispatch(&ctx, sub),
         Cmd::Model { sub } => cmd::model::dispatch(&ctx, sub),
         Cmd::Report { sub } => cmd::report::dispatch(&ctx, sub),
+        Cmd::Experiment { sub } => cmd::experiment::dispatch(&ctx, sub),
         Cmd::Worker(cmd_args) => cmd::worker::dispatch(&ctx, cmd_args),
     }
 }

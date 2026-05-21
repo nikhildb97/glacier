@@ -91,6 +91,24 @@ class EventEmitter:
     def log(self, message: str, level: str = "info") -> None:
         self.emit("log", level=level, message=message)
 
+    def failure(
+        self,
+        prompt: str,
+        output: str,
+        reason: str,
+        **meta: Any,
+    ) -> None:
+        """Record a model-output failure for later inspection via
+        ``rlhf experiment failures <run_id>``. ``meta`` accepts any extra
+        JSON-able fields (e.g. category, expected, model_id)."""
+        self.emit(
+            "failure",
+            prompt=prompt,
+            output=output,
+            reason=reason,
+            **meta,
+        )
+
     def close(self) -> None:
         try:
             self._fh.flush()
