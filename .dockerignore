@@ -1,0 +1,38 @@
+# Build artifacts and caches — none of this should reach the build context.
+target/
+**/target/
+**/__pycache__/
+**/*.pyc
+rlhf/.venv/
+.venv/
+node_modules/
+**/node_modules/
+.next/
+**/.next/
+
+# Local state + run outputs — these live on host bind mounts, not in the image.
+state/
+artifacts/runs/
+artifacts/models/
+data/raw/
+data/labeled/
+data/splits/
+data/generated/
+
+# Secrets and editor / OS noise.
+.env
+.env.*
+!.env.example
+.DS_Store
+.claude/
+plugins/
+
+# Big checked-in artifacts we don't want bloating the image.
+*.pkl
+*.bin
+*.safetensors
+rlhf/models/*
+
+# VCS.
+.git/
+.gitignore

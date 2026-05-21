@@ -1,8 +1,91 @@
 version: "3.9"
 
+# Two stacks share this file:
+#
+#   - default (no profile): the RLHF MVP — control plane, worker daemon,
+#     reward server, and Streamlit dashboard. Brought up by `docker compose up`.
+#
+#   - phase1:               the original video-routing services (Go + Rust +
+#     Postgres + Redis). Brought up by `docker compose --profile phase1 up`.
+#
+#   - gen:                  optional Ollama runtime for response generation.
+#     Brought up by `docker compose --profile gen up`.
+
+x-rlhf-base: &rlhf-base
+  build:
+    context: .
+    dockerfile: Dockerfile.rlhf
+  image: glacier/rlhf:dev
+  environment:
+    GLACIER_ROOT: /app
+    RLHF_CLI: /usr/local/bin/rlhf
+    HF_HOME: /root/.cache/huggingface
+    OLLAMA_HOST: http://ollama:11434       # used only when the gen profile is up
+    RLHF_SERVER_URL: http://rlhf-reward:8090
+  volumes:
+    - rlhf_state:/app/state                # SQLite + backups (named, survives rebuilds)
+    - ./artifacts:/app/artifacts           # per-run dirs + model symlinks (host-visible)
+    - ./data:/app/data                     # raw/labeled/splits/generated JSONL
+    - ./configs:/app/configs               # experiment yaml configs
+    - ./rlhf/models:/app/rlhf/models       # reward_head.pkl + future merged weights
+    - hf_cache:/root/.cache/huggingface    # HF model downloads survive container life
+  working_dir: /app
+
 services:
+  # ── RLHF MVP services (default profile) ──────────────────────────────────
+  # Long-lived job runner. Claims queued jobs on `default` lane, reaps stale.
+  rlhf-worker:
+    <<: *rlhf-base
+    command: ["rlhf", "worker", "--lane", "default", "--poll-seconds", "2", "--stale-after-seconds", "60"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "test", "-f", "/app/state/glacier.db"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # FastAPI reward-model server on :8090. router-rust (Phase 1) calls this when up.
+  rlhf-reward:
+    <<: *rlhf-base
+    command: ["rlhf", "serve", "reward", "--host", "0.0.0.0", "--port", "8090"]
+    ports:
+      - "8090:8090"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8090/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  # Streamlit dashboard on :8502.
+  rlhf-dashboard:
+    <<: *rlhf-base
+    command: ["rlhf", "serve", "dashboard", "--port", "8502"]
+    ports:
+      - "8502:8502"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8502"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+
+  # ── Optional generation backend (gen profile) ────────────────────────────
+  # Ollama serves small open LLMs for `workers/generate.py` (when written).
+  # `docker compose --profile gen up` brings it up alongside the RLHF stack.
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["gen"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+
+  # ── Phase 1 services (phase1 profile) ────────────────────────────────────
   postgres:
     image: postgres:16
+    profiles: ["phase1"]
     environment:
       POSTGRES_DB: glacier
       POSTGRES_USER: glacier
@@ -19,6 +102,7 @@ services:
 
   redis:
     image: redis:7
+    profiles: ["phase1"]
     ports:
       - "6379:6379"
     command: ["redis-server", "--save", "", "--appendonly", "no"]
@@ -30,12 +114,14 @@ services:
 
   router-rust:
     image: rust:1.78
+    profiles: ["phase1"]
     working_dir: /workspace/apps/router-rust
     environment:
       DATABASE_URL: postgres://glacier:glacier@postgres:5432/glacier?sslmode=disable
       ROUTER_PORT: "8081"
       RELIABILITY_FLOOR: "0.75"
       RUST_LOG: info
+      RLHF_SERVER_URL: http://rlhf-reward:8090
     command: ["sh", "-lc", "cargo run --release"]
     volumes:
       - .:/workspace
@@ -47,6 +133,7 @@ services:
 
   api-go:
     image: golang:1.22
+    profiles: ["phase1"]
     working_dir: /workspace/apps/api-go
     environment:
       API_PORT: "8080"
@@ -72,7 +159,7 @@ services:
 
   db-init:
     image: postgres:16
-    profiles: ["tools"]
+    profiles: ["phase1", "tools"]
     working_dir: /workspace
     environment:
       PGPASSWORD: glacier
@@ -80,7 +167,7 @@ services:
       [
         "sh",
         "-lc",
-        "set -e; for f in db/migrations/*.sql; do psql -h postgres -U glacier -d glacier -v ON_ERROR_STOP=1 -f \"$f\"; done; psql -h postgres -U glacier -d glacier -v ON_ERROR_STOP=1 -f db/seeds/001_seed.sql"
+        "set -e; for f in db/migrations/*.sql; do psql -h postgres -U glacier -d glacier -v ON_ERROR_STOP=1 -f \"$$f\"; done; psql -h postgres -U glacier -d glacier -v ON_ERROR_STOP=1 -f db/seeds/001_seed.sql"
       ]
     volumes:
       - .:/workspace
@@ -89,4 +176,7 @@ services:
         condition: service_healthy
 
 volumes:
-  postgres_data:
+  rlhf_state:       # SQLite for the control plane; named so it survives compose down
+  hf_cache:         # Hugging Face model downloads (~22 MB sentence-transformer + more)
+  postgres_data:    # Phase 1 only
+  ollama_data:      # gen profile only — model blobs

@@ -53,7 +53,23 @@ cd apps/worker-rust && cargo run     # :8082
 cd apps/web         && npm run dev   # :3000
 ```
 
-**Docker**: `make up` / `make migrate` / `make logs` / `make down`.
+**Docker**:
+
+```bash
+make docker-up          # builds + starts rlhf-worker, rlhf-reward (:8090), rlhf-dashboard (:8502)
+make docker-logs        # tail -f all services
+make docker-down        # stop everything
+make docker-shell       # bash inside the same image with all mounts (for ad-hoc CLI)
+make docker-run-task TASK="eval run --config configs/experiments/eval-smoke.yaml"
+
+# Phase 1 stack (Postgres + Redis + Go API + Rust router):
+docker compose --profile phase1 up
+# Optional Ollama backend (alongside the MVP):
+docker compose --profile gen up
+
+# Legacy direct compose targets:
+make up | make migrate | make logs | make down   # equivalent to --profile phase1
+```
 
 **RLHF control plane** (Rust CLI + Python workers, SQLite-backed):
 
@@ -168,3 +184,7 @@ cd apps/web && npm run build    # full Next build (Vercel parity)
 - **Streamlit dashboard at `rlhf serve dashboard` (`:8502`)** — read-only view over `state/glacier.db`. Five pages in `rlhf/workers/dashboard.py`: Leaderboard (eval table + accuracy-over-time), Experiments (pick up to 4 training runs, diff hyperparams + plot metric trajectories), Failures (browse `kind='failure'` events filtered by category/use_case + bar chart), Models (registry view with active model highlighted), Compare runs (join two evals' step events on `eval_id`, surface improved / worsened / regression cases), Export (one-click markdown or HTML download via shell-out to `rlhf report`). The dashboard **never writes** — for state changes use the CLI.
 - **Metric-name conventions** the dashboard auto-renders: `holdout_accuracy`, `top1_hit_rate`, `policy_compliance`, `hallucination_score`, `win_rate`, `train_loss`, `eval_loss`. Future workers that emit any of these names get charted automatically — no dashboard change needed. Keep names lowercase + snake_case so the join on `metrics.name` is stable.
 - **HTML report export**: `rlhf report html --kind leaderboard --last N [--out path]` and `--kind run --id <id>` use `pulldown-cmark` to render the same markdown the `report` subcommand emits. Inline CSS, no JS, single file. The dashboard Export page just shells out to this command and surfaces a download button.
+- **Containerization** lives in `Dockerfile.rlhf` (multi-stage: `rust:1.78-bookworm` builds the `rlhf` binary; `python:3.11-slim-bookworm` runtime gets the binary plus a CPU torch wheel, `rlhf/requirements.txt`, `rlhf/use_cases/customer_support/requirements.txt`, streamlit, pandas, sqlite3). **One image, multiple services** in `docker-compose.yml`: `rlhf-worker` (daemon), `rlhf-reward` (FastAPI on :8090), `rlhf-dashboard` (Streamlit on :8502) — all share the same `glacier/rlhf:dev` image with different `command:`. The Phase 1 services (postgres/redis/router-rust/api-go/db-init) moved behind a `phase1` compose profile so `docker compose up` brings up the RLHF MVP only by default.
+- **Volume strategy** (in compose): `state/` → named volume `rlhf_state` so SQLite survives `compose down`; `artifacts/`, `data/`, `configs/`, `rlhf/models/` are bind-mounted from the host for `ls`-friendly inspection; `~/.cache/huggingface` → named volume `hf_cache` so HF model downloads survive container life. The SQLite "only Rust writes" contract still holds inside the container — all services share `/app/state/glacier.db`, but only `rlhf-worker` and direct CLI invocations call `runs::create`/`enqueue`/etc.
+- **GPU upgrade path** (single Dockerfile change): swap `python:3.11-slim-bookworm` for `nvidia/cuda:12.1.1-runtime-ubuntu22.04` + install Python 3.11, replace the CPU torch wheel (`--index-url …whl/cpu`) with the matching CUDA wheel (`--index-url …whl/cu121`), and add `deploy: { resources: { reservations: { devices: [{ driver: nvidia, count: all, capabilities: [gpu] }] } } }` to the worker service. No app code changes — the workers' `device_map='auto'`/MPS detection already covers it.
+- **Common Docker gotchas (Rust + Python ML)**: (1) build cargo with a `--mount=type=cache` BuildKit cache or it recompiles every layer change; (2) install torch CPU/CUDA wheels via `--index-url` *separately* from other deps or they leak through to everything else; (3) on Apple Silicon, set `--platform linux/amd64` when building images destined for cloud x86_64 GPUs; (4) bind-mounted SQLite on macOS has spotty fsync — keep it in a *named* volume (`rlhf_state`) in compose, not a bind mount; (5) Streamlit needs `--server.headless true` in containers (already set in `serve dashboard`); (6) the build context gets huge fast — keep `.dockerignore` aggressive (excludes `target/`, `.venv`, `artifacts/runs/`, `data/raw/`, etc.).

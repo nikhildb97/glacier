@@ -1,0 +1,91 @@
+# syntax=docker/dockerfile:1.6
+#
+# Glacier RLHF MVP — single image bundling the Rust CLI + the Python ML stack.
+#
+# Layout:
+#   stage 1 (rust-builder): builds the `rlhf` binary from rlhf-cli-rust/.
+#   stage 2 (runtime):      python:3.11-slim + CPU torch + rlhf workers + the
+#                           binary copied in. One image, many services in compose.
+#
+# Build:
+#   docker build -f Dockerfile.rlhf -t glacier/rlhf:dev .
+#
+# Apple Silicon → cloud x86_64:
+#   docker buildx build --platform linux/amd64 -f Dockerfile.rlhf -t glacier/rlhf:dev .
+
+ARG RUST_VERSION=1.78
+ARG PY_VERSION=3.11
+
+# ─── stage 1: Rust builder ────────────────────────────────────────────────
+FROM rust:${RUST_VERSION}-bookworm AS rust-builder
+WORKDIR /build
+
+# Workspace declarations come first so layer caches the dep graph.
+COPY Cargo.toml Cargo.lock ./
+
+# All workspace members must exist for Cargo to resolve the workspace,
+# even though we only build rlhf-cli-rust below.
+COPY rlhf-cli-rust ./rlhf-cli-rust
+COPY apps ./apps
+
+# Build only the CLI. --locked refuses unexpected Cargo.lock churn.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --locked -p rlhf-cli-rust && \
+    cp /build/target/release/rlhf /usr/local/bin/rlhf
+
+# ─── stage 2: Python runtime ──────────────────────────────────────────────
+FROM python:${PY_VERSION}-slim-bookworm AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HF_HOME=/root/.cache/huggingface \
+    PYTHONPATH=/app \
+    RLHF_CLI=/usr/local/bin/rlhf \
+    GLACIER_ROOT=/app
+
+# OS deps: git for rev-parse on run create; sqlite3 for hot-copy backups;
+# build-essential for any pure-python packages with C extensions; curl for healthchecks.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        git sqlite3 build-essential curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Install torch CPU wheel separately from the rest — its index URL would
+# otherwise force every other package to resolve from pytorch.org.
+RUN pip install --upgrade pip && \
+    pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+# RLHF Python deps. requirements.txt is small enough that copy + install in
+# one layer is fine; if it grows, split it for better caching.
+COPY rlhf/requirements.txt /tmp/rlhf-requirements.txt
+RUN pip install -r /tmp/rlhf-requirements.txt && rm /tmp/rlhf-requirements.txt
+
+# CS pipeline + dashboard deps (transformers/trl/peft/datasets + streamlit + pandas).
+COPY rlhf/use_cases/customer_support/requirements.txt /tmp/cs-requirements.txt
+RUN pip install -r /tmp/cs-requirements.txt && rm /tmp/cs-requirements.txt
+RUN pip install streamlit pandas
+
+# The Rust binary from stage 1.
+COPY --from=rust-builder /usr/local/bin/rlhf /usr/local/bin/rlhf
+
+# App code. Put this last so code edits don't bust the dep layers.
+COPY rlhf ./rlhf
+COPY rlhf-cli-rust ./rlhf-cli-rust
+COPY configs ./configs
+COPY scripts ./scripts
+COPY Makefile ./Makefile
+COPY db ./db
+
+# State dirs created here so even fresh containers without bind mounts work.
+RUN mkdir -p state/backups artifacts/runs artifacts/models \
+             data/raw data/labeled data/splits data/generated
+
+EXPOSE 8090 8501 8502
+
+# Default = help. Each compose service overrides this with its own command.
+CMD ["rlhf", "--help"]

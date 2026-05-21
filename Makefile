@@ -3,7 +3,8 @@ SHELL := /bin/zsh
 .PHONY: up down logs migrate migrate-local snapshots-local replay-local seed-history \
         rlhf-bootstrap rlhf-serve rlhf-online rlhf-eval \
         cs-pipeline cs-generate cs-label cs-export cs-sft cs-dpo cs-eval cs-pairwise \
-        cli-build cli-init cli-smoke cli-worker cli-leaderboard cli-backup
+        cli-build cli-init cli-smoke cli-worker cli-leaderboard cli-backup \
+        docker-build docker-up docker-down docker-shell docker-logs docker-run-task
 
 DATABASE_URL  ?= postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable
 WINDOW_HOURS  ?= 24
@@ -115,3 +116,35 @@ cli-leaderboard: cli-build
 
 cli-backup:
 	./scripts/backup.sh
+
+# ── Docker (Dockerfile.rlhf + docker-compose.yml) ─────────────────────────────
+# Default profile = RLHF MVP (worker daemon, reward server, dashboard).
+# Override with PROFILE=phase1 to bring up the Phase 1 services instead, or
+# PROFILE=gen to include the Ollama generation backend alongside the MVP.
+PROFILE ?=
+COMPOSE = docker compose $(if $(PROFILE),--profile $(PROFILE),)
+
+docker-build:
+	$(COMPOSE) build
+
+docker-up: docker-build
+	$(COMPOSE) up -d
+	@echo
+	@echo "  dashboard: http://localhost:8502"
+	@echo "  reward:    http://localhost:8090/health"
+	@echo "  logs:      make docker-logs"
+
+docker-logs:
+	$(COMPOSE) logs -f
+
+docker-down:
+	$(COMPOSE) down
+
+# Drop into a shell inside the RLHF image with the same env + mounts as the workers.
+docker-shell:
+	docker compose run --rm rlhf-worker bash
+
+# Run a one-shot CLI task (e.g. `make docker-run-task TASK="eval run --config configs/experiments/eval-smoke.yaml"`).
+TASK ?= --help
+docker-run-task:
+	docker compose run --rm rlhf-worker rlhf $(TASK)
