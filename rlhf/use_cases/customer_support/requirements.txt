@@ -4,6 +4,7 @@
 httpx>=0.27,<1.0           # Ollama HTTP client (generation)
 tqdm>=4.66,<5.0            # progress bars
 streamlit>=1.36,<2.0       # local human-labeling UI
+pyyaml>=6.0,<7.0           # config.yaml parsing (pipeline.py)
 
 # SFT stack — Apple Silicon (MPS) supported natively by these versions.
 # IMPORTANT: do not add bitsandbytes — it requires CUDA and will not work

@@ -1,0 +1,59 @@
+# Customer-support RLHF pipeline configuration.
+#
+# Edit this file; pipeline.py reads it as the single source of truth for
+# hyperparameters. The underlying scripts still accept CLI args directly
+# (so you can also bypass this config by running scripts standalone).
+#
+# Paths are relative to rlhf/use_cases/customer_support/.
+
+base_model:
+  # Ollama tag used for candidate generation
+  ollama_tag: "qwen2.5:1.5b"
+  # Hugging Face id used for SFT, DPO, and eval (same family as ollama_tag)
+  hf_id: "Qwen/Qwen2.5-1.5B-Instruct"
+
+# ── Step: generate candidate responses ─────────────────────────────────────
+generation:
+  temperatures: [0.4, 0.9]   # one candidate per temperature → 2 per prompt
+  max_tokens: 256
+
+# ── Step: SFT (LoRA) ───────────────────────────────────────────────────────
+sft:
+  output_dir: "models/sft-v1"
+  epochs: 3
+  lora_r: 8
+  lora_alpha: 16
+  learning_rate: 2.0e-4
+  batch_size: 1
+  grad_accum: 4
+  max_seq_length: 1024
+  val_fraction: 0.2
+  dtype: "fp32"              # fp32 / bf16 / fp16
+  seed: 42
+
+# ── Step: DPO (LoRA on top of merged SFT) ──────────────────────────────────
+dpo:
+  output_dir: "models/dpo-v1"
+  sft_adapter: "models/sft-v1"
+  epochs: 1
+  beta: 0.1
+  lora_r: 16
+  lora_alpha: 32
+  learning_rate: 5.0e-6
+  batch_size: 1
+  grad_accum: 4
+  max_length: 1024
+  max_prompt_length: 512
+  val_fraction: 0.2
+  label_smoothing: 0.0
+  dtype: "fp32"
+  seed: 42
+
+# ── Step: eval (generate + auto-grade + report) ────────────────────────────
+eval:
+  checkpoints: ["base", "sft", "dpo"]   # which checkpoints to run
+  max_new_tokens: 256
+  baseline: "qwen2.5-1.5b-instruct@base"
+  challenger: "qwen2.5-1.5b-instruct@dpo"
+  min_uplift: 0.10
+  min_high_risk: 0.80

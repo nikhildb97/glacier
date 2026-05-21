@@ -20,3 +20,7 @@ data/human_pairwise.jsonl
 data/eval_report.md
 data/eval_summary.csv
 data/eval_details.csv
+
+# Pipeline orchestrator logs + audit trail
+data/logs/
+data/run_log.jsonl

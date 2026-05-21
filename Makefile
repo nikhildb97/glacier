@@ -1,11 +1,17 @@
 SHELL := /bin/zsh
 
 .PHONY: up down logs migrate migrate-local snapshots-local replay-local seed-history \
-        rlhf-bootstrap rlhf-serve rlhf-online rlhf-eval
+        rlhf-bootstrap rlhf-serve rlhf-online rlhf-eval \
+        cs-pipeline cs-generate cs-label cs-export cs-sft cs-dpo cs-eval cs-pairwise
 
 DATABASE_URL  ?= postgres://glacier:glacier@localhost:5432/glacier?sslmode=disable
 WINDOW_HOURS  ?= 24
 RLHF_PY       ?= rlhf/.venv/bin/python
+
+# Customer-support RLHF use case (rlhf/use_cases/customer_support/).
+# Shares a venv with rlhf/ by default; override CS_PY to use a separate one.
+CS_DIR        ?= rlhf/use_cases/customer_support
+CS_PY         ?= $(RLHF_PY)
 
 up:
 	docker compose up -d
@@ -53,3 +59,30 @@ rlhf-online:
 # Holdout accuracy + use-case top-1 hit rate.
 rlhf-eval:
 	$(RLHF_PY) rlhf/scripts/04_eval.py
+
+# ── Customer-support pipeline (rlhf/use_cases/customer_support/) ─────────────
+# End-to-end orchestration via pipeline.py + config.yaml.
+cs-pipeline:
+	$(CS_PY) $(CS_DIR)/pipeline.py all
+
+cs-generate:
+	$(CS_PY) $(CS_DIR)/pipeline.py generate
+
+cs-export:
+	$(CS_PY) $(CS_DIR)/pipeline.py export
+
+cs-sft:
+	$(CS_PY) $(CS_DIR)/pipeline.py sft
+
+cs-dpo:
+	$(CS_PY) $(CS_DIR)/pipeline.py dpo
+
+cs-eval:
+	$(CS_PY) $(CS_DIR)/pipeline.py eval
+
+# Interactive Streamlit apps — launched directly (not via pipeline.py).
+cs-label:
+	$(CS_PY) -m streamlit run $(CS_DIR)/scripts/label.py
+
+cs-pairwise:
+	$(CS_PY) -m streamlit run $(CS_DIR)/scripts/pairwise_eval.py
