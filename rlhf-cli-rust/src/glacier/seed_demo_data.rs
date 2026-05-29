@@ -25,8 +25,11 @@
 
 use crate::cmd::Ctx;
 use crate::glacier::schemas::{
-    generation_run::GenerationRun, provider_model::ProviderModel, video_prompt::VideoPrompt,
-    ModelId, PromptId, RunId, Validate, CURRENT_SCHEMA_VERSION,
+    feedback::{OperatorFeedback, UserFeedback},
+    generation_run::GenerationRun,
+    provider_model::ProviderModel,
+    video_prompt::VideoPrompt,
+    FeedbackId, ModelId, PromptId, RunId, Validate, CURRENT_SCHEMA_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use std::path::Path;
@@ -71,9 +74,17 @@ pub fn run(ctx: &Ctx, output_dir: &Path, force: bool) -> Result<()> {
     let prompts_path = abs_dir.join("prompts.jsonl");
     let models_path = abs_dir.join("models.jsonl");
     let runs_path = abs_dir.join("runs.jsonl");
+    let user_feedback_path = abs_dir.join("user_feedback.jsonl");
+    let operator_feedback_path = abs_dir.join("operator_feedback.jsonl");
 
     if !force {
-        for p in [&prompts_path, &models_path, &runs_path] {
+        for p in [
+            &prompts_path,
+            &models_path,
+            &runs_path,
+            &user_feedback_path,
+            &operator_feedback_path,
+        ] {
             if p.exists() {
                 bail!("{} already exists; pass --force to overwrite", p.display());
             }
@@ -99,8 +110,12 @@ pub fn run(ctx: &Ctx, output_dir: &Path, force: bool) -> Result<()> {
         bail!("seed: expected >= 50 prompts, got {}", prompts.len());
     }
 
-    // 3. Runs — deterministic LCG seeded by SEED.
-    let runs = build_runs(&prompts, &models)?;
+    // 3. Runs — deterministic LCG seeded by SEED. We thread the rng across
+    //    the run + feedback builders so the feedback rows draw from the same
+    //    sequence after the runs are emitted (matching the spec's "stream
+    //    from the same generator after the runs are emitted" rule).
+    let mut rng = Lcg::new(SEED);
+    let runs = build_runs(&prompts, &models, &mut rng)?;
     for r in &runs {
         r.validate()
             .map_err(|v| anyhow::anyhow!("run {} failed validate: {}", r.run_id, v.join("; ")))?;
@@ -109,17 +124,62 @@ pub fn run(ctx: &Ctx, output_dir: &Path, force: bool) -> Result<()> {
         bail!("seed: expected >= 100 runs, got {}", runs.len());
     }
 
-    // 4. Write — only after every record passed validation.
+    // 4. User feedback (60+) and operator feedback (40+).
+    let user_feedback = build_user_feedback(&runs, &models, &mut rng);
+    for u in &user_feedback {
+        u.validate().map_err(|v| {
+            anyhow::anyhow!(
+                "user feedback {} failed validate: {}",
+                u.feedback_id,
+                v.join("; ")
+            )
+        })?;
+    }
+    if user_feedback.len() < 60 {
+        bail!(
+            "seed: expected >= 60 user_feedback rows, got {}",
+            user_feedback.len()
+        );
+    }
+    let operator_feedback = build_operator_feedback(&runs, &mut rng);
+    for o in &operator_feedback {
+        o.validate().map_err(|v| {
+            anyhow::anyhow!(
+                "operator feedback {} failed validate: {}",
+                o.feedback_id,
+                v.join("; ")
+            )
+        })?;
+    }
+    if operator_feedback.len() < 40 {
+        bail!(
+            "seed: expected >= 40 operator_feedback rows, got {}",
+            operator_feedback.len()
+        );
+    }
+
+    // 5. Write — only after every record passed validation.
     std::fs::create_dir_all(&abs_dir).with_context(|| format!("creating {}", abs_dir.display()))?;
     write_jsonl(&prompts_path, &prompts)?;
     write_jsonl(&models_path, &models)?;
     write_jsonl(&runs_path, &runs)?;
+    write_jsonl(&user_feedback_path, &user_feedback)?;
+    write_jsonl(&operator_feedback_path, &operator_feedback)?;
+
+    // Note: this command only writes JSONL — it does not touch SQLite. That
+    // keeps `make glacier-smoke` byte-stable (the smoke harness asserts an
+    // exact prompts/runs row count and would fail if seed-demo-data pre-
+    // populated those tables). The v1.1 feedback ingest commands resolve
+    // run_ids and model_ids against both SQLite and `data/glacier/seed/`,
+    // so the seed remains end-to-end usable without crossing into DB writes.
 
     println!(
-        "seed-demo-data: wrote {} prompts, {} models, {} runs to {}",
+        "seed-demo-data: wrote {} prompts, {} models, {} runs, {} user_feedback, {} operator_feedback to {}",
         prompts.len(),
         models.len(),
         runs.len(),
+        user_feedback.len(),
+        operator_feedback.len(),
         abs_dir
             .strip_prefix(&ctx.root)
             .unwrap_or(abs_dir.as_path())
@@ -129,6 +189,8 @@ pub fn run(ctx: &Ctx, output_dir: &Path, force: bool) -> Result<()> {
         prompts = prompts.len(),
         models = models.len(),
         runs = runs.len(),
+        user_feedback = user_feedback.len(),
+        operator_feedback = operator_feedback.len(),
         "seed-demo-data: done"
     );
     Ok(())
@@ -638,8 +700,11 @@ impl Lcg {
     }
 }
 
-fn build_runs(prompts: &[VideoPrompt], models: &[ProviderModel]) -> Result<Vec<GenerationRun>> {
-    let mut rng = Lcg::new(SEED);
+fn build_runs(
+    prompts: &[VideoPrompt],
+    models: &[ProviderModel],
+    rng: &mut Lcg,
+) -> Result<Vec<GenerationRun>> {
     let mut runs: Vec<GenerationRun> = Vec::with_capacity(120);
     let mut row_order = 0_i64;
     const FAILURE_REASONS: &[&str] = &[
@@ -847,6 +912,290 @@ fn summarize_output(prompt: &VideoPrompt, model: &ProviderModel, chosen: bool) -
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Feedback.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const QUALITY_TAGS_POOL: &[&str] = &[
+    "sharp",
+    "natural-motion",
+    "on-brand",
+    "crisp-audio",
+    "color-accurate",
+    "smooth-transitions",
+    "expressive-faces",
+];
+const FAILURE_TAGS_POOL: &[&str] = &[
+    "blurry",
+    "off-brand",
+    "motion-tearing",
+    "audio-clip",
+    "wrong-aspect-ratio",
+    "uncanny-faces",
+    "duration-mismatch",
+];
+
+const POSITIVE_COMMENTS: &[&str] = &[
+    "loved the lighting and pacing",
+    "great motion and composition",
+    "this nailed the brand tone",
+    "smooth cuts, very on-brief",
+    "exactly the look I wanted",
+];
+const NEGATIVE_COMMENTS: &[&str] = &[
+    "looked bad — motion was tearing",
+    "off-brand for what I asked for",
+    "audio clipped at the end",
+    "too blurry for a hero shot",
+    "feels uncanny and stiff",
+];
+const MIXED_COMMENTS: &[&str] = &[
+    "good idea but execution mid",
+    "right vibe, wrong colors",
+    "promising but needs cleanup",
+];
+
+fn build_user_feedback(
+    runs: &[GenerationRun],
+    models: &[ProviderModel],
+    rng: &mut Lcg,
+) -> Vec<UserFeedback> {
+    let mut out: Vec<UserFeedback> = Vec::with_capacity(80);
+    let success_runs: Vec<&GenerationRun> =
+        runs.iter().filter(|r| r.outcome == "success").collect();
+    // Pick ~60 % of the success-run pool — clamps to at least 60 rows.
+    let target = ((success_runs.len() as f64) * 0.6).round() as usize;
+    let n = target.max(60).min(success_runs.len());
+    for i in 0..n {
+        let run = success_runs[i];
+        let bucket_roll = rng.next_f64();
+        let (rating, thumbs_up, q_tags, f_tags, comment_pool, rlhf_score) = if bucket_roll < 0.70 {
+            // Positive cohort.
+            let rating = if rng.next_f64() < 0.5 { 5_u8 } else { 4_u8 };
+            let n_q = 1 + ((rng.next_u64() as usize) % 3);
+            let q: Vec<String> = (0..n_q)
+                .map(|_| (*rng.pick(QUALITY_TAGS_POOL)).to_string())
+                .collect();
+            (
+                Some(rating),
+                Some(true),
+                dedupe(q),
+                Vec::<String>::new(),
+                POSITIVE_COMMENTS,
+                Some(round2(0.78 + 0.18 * rng.next_f64())),
+            )
+        } else if bucket_roll < 0.90 {
+            // Negative cohort.
+            let rating = if rng.next_f64() < 0.5 { 1_u8 } else { 2_u8 };
+            let n_f = 1 + ((rng.next_u64() as usize) % 3);
+            let f: Vec<String> = (0..n_f)
+                .map(|_| (*rng.pick(FAILURE_TAGS_POOL)).to_string())
+                .collect();
+            (
+                Some(rating),
+                Some(false),
+                Vec::<String>::new(),
+                dedupe(f),
+                NEGATIVE_COMMENTS,
+                Some(round2(0.05 + 0.20 * rng.next_f64())),
+            )
+        } else {
+            // Mixed cohort.
+            (
+                Some(3_u8),
+                None,
+                dedupe(vec![(*rng.pick(QUALITY_TAGS_POOL)).to_string()]),
+                dedupe(vec![(*rng.pick(FAILURE_TAGS_POOL)).to_string()]),
+                MIXED_COMMENTS,
+                Some(round2(0.45 + 0.15 * rng.next_f64())),
+            )
+        };
+        let comment = (*rng.pick(comment_pool)).to_string();
+        let thumbs = thumbs_up.map(|b| if b { "up" } else { "down" }.to_string());
+
+        // Cross-comparison: some rows attach a preferred_model_id (positives)
+        // or rejected_model_id (negatives); occasionally both (a clear pair).
+        let (preferred, rejected) = pick_pref_pair(run, models, thumbs_up, rng);
+
+        out.push(UserFeedback {
+            schema_version: CURRENT_SCHEMA_VERSION.to_string(),
+            feedback_id: FeedbackId::new(synth_ulid(SEED ^ (0xFEED_u64 + i as u64))),
+            run_id: run.run_id.clone(),
+            rating,
+            rlhf_comment: Some(comment),
+            rlhf_score,
+            thumbs,
+            thumbs_up,
+            preferred_model_id: preferred,
+            rejected_model_id: rejected,
+            quality_tags: q_tags,
+            failure_tags: f_tags,
+            source: "cli-user".to_string(),
+            created_at: bump_ts(BASE_TS, 1000 + i as i64),
+        });
+    }
+    out
+}
+
+fn pick_pref_pair(
+    run: &GenerationRun,
+    models: &[ProviderModel],
+    thumbs_up: Option<bool>,
+    rng: &mut Lcg,
+) -> (Option<ModelId>, Option<ModelId>) {
+    let mut other_candidates: Vec<&ModelId> = run
+        .candidate_model_ids
+        .iter()
+        .filter(|m| m != &&run.model_id)
+        .collect();
+    if other_candidates.is_empty() {
+        // Top up with a non-matching catalog model.
+        for m in models {
+            if m.model_id != run.model_id {
+                other_candidates.push(&m.model_id);
+                break;
+            }
+        }
+    }
+    let other = other_candidates
+        .first()
+        .map(|m| (*m).clone())
+        .unwrap_or_else(|| run.model_id.clone());
+    let roll = rng.next_f64();
+    match thumbs_up {
+        Some(true) if roll < 0.6 => {
+            // Preferred = the chosen model.
+            if roll < 0.3 {
+                (Some(run.model_id.clone()), Some(other.clone()))
+            } else {
+                (Some(run.model_id.clone()), None)
+            }
+        }
+        Some(false) if roll < 0.6 => {
+            // Rejected = the chosen model; preferred = the other candidate.
+            if roll < 0.3 {
+                (Some(other.clone()), Some(run.model_id.clone()))
+            } else {
+                (None, Some(run.model_id.clone()))
+            }
+        }
+        _ => (None, None),
+    }
+}
+
+fn dedupe(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn build_operator_feedback(runs: &[GenerationRun], rng: &mut Lcg) -> Vec<OperatorFeedback> {
+    let mut out: Vec<OperatorFeedback> = Vec::with_capacity(60);
+    let reviewers = ["reviewer_alice", "reviewer_bob", "reviewer_carol"];
+    // 1 op-feedback per ~3rd run, biased toward success runs. Aim for >= 40.
+    let mut row_idx = 0_usize;
+    for (i, run) in runs.iter().enumerate() {
+        if i % 3 != 0 {
+            continue;
+        }
+        let high_quality = run.quality >= 7.0 && run.outcome == "success";
+        let low_quality = run.outcome == "failure" || run.quality < 5.0;
+
+        // Score distribution centered on the run's existing quality (scaled to
+        // [0, 1] from the 0–10 quality scale).
+        let center = (run.quality / 10.0).clamp(0.0, 1.0);
+        // Pick 4–6 score fields to populate so all rows carry signal but vary
+        // their axis coverage.
+        let n_scores = 4 + ((rng.next_u64() as usize) % 3);
+        let score_at =
+            |rng: &mut Lcg, jitter: f64| -> f64 { clamp(center + jitter * rng.gauss(), 0.0, 1.0) };
+        let pa = if n_scores > 0 {
+            Some(round2(score_at(rng, 0.05)))
+        } else {
+            None
+        };
+        let vq = if n_scores > 1 {
+            Some(round2(score_at(rng, 0.06)))
+        } else {
+            None
+        };
+        let mq = if n_scores > 2 {
+            Some(round2(score_at(rng, 0.07)))
+        } else {
+            None
+        };
+        let bs = if n_scores > 3 {
+            Some(round2(score_at(rng, 0.05)))
+        } else {
+            None
+        };
+        let realism = if n_scores > 4 {
+            Some(round2(score_at(rng, 0.06)))
+        } else {
+            None
+        };
+        let cost_ok = if n_scores > 5 {
+            Some(round2(score_at(rng, 0.10)))
+        } else {
+            None
+        };
+
+        let approved_train = if high_quality {
+            Some(rng.next_f64() < 0.70)
+        } else if low_quality {
+            Some(false)
+        } else {
+            Some(rng.next_f64() < 0.40)
+        };
+        let approved_eval = if high_quality {
+            Some(rng.next_f64() < 0.85)
+        } else {
+            Some(rng.next_f64() < 0.30)
+        };
+
+        let category = if low_quality {
+            Some("instruction_follow".to_string())
+        } else {
+            None
+        };
+        let note = if low_quality {
+            "low-quality output, do not promote".to_string()
+        } else if high_quality {
+            "clean and on-brief".to_string()
+        } else {
+            "mid result, needs another pass".to_string()
+        };
+
+        let reviewer = reviewers[row_idx % reviewers.len()];
+        out.push(OperatorFeedback {
+            schema_version: CURRENT_SCHEMA_VERSION.to_string(),
+            feedback_id: FeedbackId::new(synth_ulid(SEED ^ (0xC0FFEE_u64 + row_idx as u64))),
+            run_id: run.run_id.clone(),
+            operator_id: reviewer.to_string(),
+            category,
+            note: Some(note),
+            override_reward: None,
+            mark_as_ideal: high_quality && rng.next_f64() < 0.20,
+            policy_violation: false,
+            prompt_adherence_score: pa,
+            visual_quality_score: vq,
+            motion_quality_score: mq,
+            brand_safety_score: bs,
+            realism_score: realism,
+            cost_acceptability_score: cost_ok,
+            latency_acceptability_score: None,
+            approved_for_training: approved_train,
+            approved_for_eval: approved_eval,
+            created_at: bump_ts(BASE_TS, 2000 + row_idx as i64),
+        });
+        row_idx += 1;
+        if row_idx >= 60 {
+            break;
+        }
+    }
+    out
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Helpers.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -981,7 +1330,7 @@ mod tests {
     fn every_run_chooses_a_candidate_model() {
         let prompts = build_prompts();
         let models = build_models();
-        let runs = build_runs(&prompts, &models).expect("build runs");
+        let runs = build_runs(&prompts, &models, &mut Lcg::new(SEED)).expect("build runs");
         assert!(
             runs.len() >= 100,
             "expected >= 100 runs, got {}",
@@ -1002,7 +1351,7 @@ mod tests {
     fn failure_rows_have_no_url_and_have_reason() {
         let prompts = build_prompts();
         let models = build_models();
-        let runs = build_runs(&prompts, &models).expect("build runs");
+        let runs = build_runs(&prompts, &models, &mut Lcg::new(SEED)).expect("build runs");
         let failures: Vec<&GenerationRun> =
             runs.iter().filter(|r| r.outcome == "failure").collect();
         assert!(
@@ -1037,7 +1386,7 @@ mod tests {
             m.validate()
                 .unwrap_or_else(|v| panic!("model {} invalid: {}", m.model_id, v.join("; ")));
         }
-        let runs = build_runs(&prompts, &models).expect("build runs");
+        let runs = build_runs(&prompts, &models, &mut Lcg::new(SEED)).expect("build runs");
         for r in &runs {
             r.validate()
                 .unwrap_or_else(|v| panic!("run {} invalid: {}", r.run_id, v.join("; ")));

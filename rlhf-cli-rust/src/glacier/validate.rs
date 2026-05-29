@@ -35,8 +35,14 @@ pub fn run(ctx: &Ctx, dir: &Path, strict: bool) -> Result<()> {
 
     let mut paths = collect_example_jsonl(&abs_dir)
         .with_context(|| format!("walking {}", abs_dir.display()))?;
-    // Also pick up the three canonical seed files written by `seed-demo-data`.
-    for rel in ["seed/prompts.jsonl", "seed/models.jsonl", "seed/runs.jsonl"] {
+    // Also pick up the canonical seed files written by `seed-demo-data`.
+    for rel in [
+        "seed/prompts.jsonl",
+        "seed/models.jsonl",
+        "seed/runs.jsonl",
+        "seed/user_feedback.jsonl",
+        "seed/operator_feedback.jsonl",
+    ] {
         let p = abs_dir.join(rel);
         if p.exists() {
             paths.push(p);
@@ -151,6 +157,8 @@ pub(crate) fn schema_for_path(parent: &str, filename: &str) -> Option<SchemaKind
             "prompts.jsonl" => return Some(SchemaKind::VideoPrompt),
             "models.jsonl" => return Some(SchemaKind::ProviderModel),
             "runs.jsonl" => return Some(SchemaKind::GenerationRun),
+            "user_feedback.jsonl" => return Some(SchemaKind::UserFeedback),
+            "operator_feedback.jsonl" => return Some(SchemaKind::OperatorFeedback),
             _ => {}
         }
     }

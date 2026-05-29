@@ -22,6 +22,11 @@ struct Cli {
 enum Cmd {
     /// Initialize state/glacier.db schema + artifacts/glacier tree.
     Init,
+    /// Print an operator-readable summary of the feedback table.
+    FeedbackSummary {
+        #[arg(long)]
+        source: Option<String>,
+    },
     /// Import a JSONL of prompts into the prompts table.
     ImportPrompts {
         #[arg(long = "from", visible_alias = "input")]
@@ -38,6 +43,23 @@ enum Cmd {
     IngestFeedback {
         #[arg(long = "from", visible_alias = "input")]
         from: PathBuf,
+    },
+    /// Ingest a JSONL of `OperatorFeedback` rows with row-level reject quarantine.
+    IngestOperatorFeedback {
+        #[arg(long = "from", visible_alias = "input")]
+        from: PathBuf,
+    },
+    /// Ingest a JSONL of `UserFeedback` rows with row-level reject quarantine.
+    IngestUserFeedback {
+        #[arg(long = "from", visible_alias = "input")]
+        from: PathBuf,
+    },
+    /// List ingested feedback rows (markdown table).
+    ListFeedback {
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
     },
     /// List the seeded video-model catalog (and per-use-case priors with --with-stats).
     ListModels {
@@ -141,6 +163,18 @@ fn main() -> Result<()> {
             glacier::generate_mock_runs::run(&ctx, selector)
         }
         Cmd::IngestFeedback { from } => glacier::ingest_feedback::run(&ctx, &from),
+        Cmd::IngestUserFeedback { from } => {
+            glacier::feedback_cli::ingest_user_feedback(&ctx, &from).map(|_| ())
+        }
+        Cmd::IngestOperatorFeedback { from } => {
+            glacier::feedback_cli::ingest_operator_feedback(&ctx, &from).map(|_| ())
+        }
+        Cmd::ListFeedback { source, limit } => {
+            glacier::feedback_cli::list_feedback(&ctx, source.as_deref(), limit)
+        }
+        Cmd::FeedbackSummary { source } => {
+            glacier::feedback_cli::feedback_summary(&ctx, source.as_deref())
+        }
         Cmd::ScoreRewards => glacier::score_rewards::run(&ctx),
         Cmd::SeedDemoData { output_dir, force } => glacier::seed_demo_data::run(
             &ctx,
