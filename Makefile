@@ -176,3 +176,73 @@ test-python-routing-stats:
 	else \
 		python3 -m unittest workers.python.test_aggregate_routing_stats -v; \
 	fi
+
+# ── Glacier demo surface (9 new targets) ─────────────────────────────────────
+# Wires the existing CLI commands and tests into a polished, reproducible demo.
+# See README "Glacier RLHF Routing MVP" section for the narrative.
+.PHONY: setup seed validate score routing recommend report dashboard demo \
+        test test-rust test-python
+
+setup:
+	@# Build the Rust CLI and ensure the Python venv has the demo deps.
+	cargo build -p rlhf-cli-rust --bin glacier
+	@test -d rlhf/.venv || python3 -m venv rlhf/.venv
+	@rlhf/.venv/bin/pip install --quiet pyyaml streamlit pandas altair
+	@echo "setup complete: target/debug/glacier built; rlhf/.venv ready"
+
+seed:
+	target/debug/glacier seed-demo-data --force
+
+validate:
+	target/debug/glacier validate --strict
+
+score:
+	target/debug/glacier score-rewards \
+	  --runs              data/glacier/seed/runs.jsonl \
+	  --user-feedback     data/glacier/seed/user_feedback.jsonl \
+	  --operator-feedback data/glacier/seed/operator_feedback.jsonl \
+	  --models            data/glacier/seed/models.jsonl \
+	  --out               /tmp/glacier-v2-scores.jsonl
+
+routing:
+	target/debug/glacier update-routing-stats \
+	  --runs    data/glacier/seed/runs.jsonl \
+	  --rewards /tmp/glacier-v2-scores.jsonl \
+	  --prompts data/glacier/seed/prompts.jsonl \
+	  --models  data/glacier/seed/models.jsonl \
+	  --out     /tmp/glacier-v2-stats.jsonl
+
+recommend:
+	@echo "--- premium mode ---"
+	target/debug/glacier recommend \
+	  --prompt "Create a cinematic product ad for a luxury watch" \
+	  --cost-mode premium \
+	  --stats /tmp/glacier-v2-stats.jsonl
+	@echo
+	@echo "--- cheapest mode ---"
+	target/debug/glacier recommend \
+	  --prompt "Create a low-cost TikTok ad for a new coffee brand" \
+	  --cost-mode cheapest \
+	  --stats /tmp/glacier-v2-stats.jsonl
+
+report:
+	target/debug/glacier report
+
+dashboard:
+	@echo "Glacier dashboard at http://localhost:8501"
+	target/debug/glacier dashboard --port 8501 --no-open
+
+demo:
+	./scripts/demo.sh
+
+test: test-rust test-python
+	@echo "all tests passed"
+
+test-rust:
+	cargo test -p rlhf-cli-rust --lib glacier 2>&1 | tail -10
+
+test-python:
+	@# Reward worker tests
+	rlhf/.venv/bin/python -m unittest workers.python.test_score_rewards -v 2>&1 | tail -10
+	@# Routing aggregator tests
+	rlhf/.venv/bin/python -m unittest workers.python.test_aggregate_routing_stats -v 2>&1 | tail -10

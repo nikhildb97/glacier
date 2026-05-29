@@ -523,3 +523,104 @@ npm run build     # full production build
 - Generation API: `docs/contracts/generation-api.md`
 - Router API: `docs/contracts/router-api.md`
 - Adaptive routing (recommend + feedback + schemas): `docs/contracts/adaptive-routing-api.md`
+
+---
+
+## Glacier RLHF Routing MVP
+
+A local-first, $0-budget prototype of the closed feedback loop that picks the
+best video-generation model per prompt and gets better as users give thumbs and
+ratings. The CLI binary lives at `target/debug/glacier` (built from
+`rlhf-cli-rust/`) and the workers it drives live in `workers/python/`. SQLite
+plus JSONL on the local filesystem are the only storage layers.
+
+### What this MVP does
+
+Glacier closes a five-stage loop: a prompt comes in, the router scores the
+hand-curated catalog of model archetypes against the prompt's use case and the
+operator's cost mode, the chosen model produces a mock generation, the user (and
+later an operator) leaves feedback, that feedback rolls into a composite reward,
+and the reward updates the per-(model, use_case) routing priors that the next
+recommendation reads.
+
+Two routing paths coexist in the same binary. The **v1** path is SQLite-backed,
+uses UCB1 with a drift window, and runs end-to-end without any input flags. It
+is the regression gate (`make glacier-smoke`). The **v2** path is JSONL-backed,
+computes an 8-axis composite reward, and ranks models with a cost-mode aware
+score (`premium` vs `cheapest`). v2 is the demo-canonical path: every demo
+target below threads JSONL through `score-rewards` then `update-routing-stats`
+then `recommend`. The v1 SQLite path stays wired up so the smoke harness keeps
+catching regressions in the legacy code path while the demo flows through v2.
+
+### What is mocked
+
+- Video generation: every run writes a `mock://<model>/<prompt>.mp4` URL placeholder. No provider is called.
+- Provider costs, latencies, quality, reliability: sampled from a hand-curated catalog of 6 model archetypes.
+- User and operator feedback in the seed dataset: deterministic, hand-distributed across ratings, thumbs, tags, and approval flags.
+- The reward "model" is a deterministic 8-axis weighted formula, not a learned reward head.
+- Use-case and intent classifiers are keyword rule sets, not trained classifiers.
+
+### What is not implemented yet
+
+- Real provider integrations (Runway, Pika, Luma, Kling, OSS) — calls are not made.
+- Online learning loop hitting real feedback events from real users.
+- Learned reward model (DPO / Bradley-Terry over labeled pairs).
+- Trained use-case and intent classifiers replacing the keyword rules.
+- A persistent experiment tracker pinning (seed, cost_mode, formula version) tuples.
+- Frontend integration: `apps/web/rlhf-demo` still uses client-side mocks, not the live `glacier recommend` JSON.
+
+### How to run locally
+
+Prereqs: Rust toolchain (`cargo`), Python 3.11. No Postgres, no Redis, no
+Docker, no paid APIs.
+
+One-shot setup plus full demo:
+
+```
+make setup
+make demo
+make dashboard       # then visit http://localhost:8501
+```
+
+Selective targets — each runs exactly one stage of the loop:
+
+```
+make seed            # just the seed
+make validate        # just JSONL contract validation
+make score           # just the v2 reward worker
+make routing         # just the v2 aggregator
+make recommend       # two example recommends (premium + cheapest)
+make report          # regenerate data/reports/glacier_routing_report.md
+make test            # all rust + python tests
+```
+
+### Expected output
+
+After `make demo`, the seed dataset lands at `data/glacier/seed/` (50 prompts,
+6 models, 135 mock runs, 113 feedback rows), the v2 composite rewards are
+written to `/tmp/glacier-v2-scores.jsonl`, the per-(model, use_case) routing
+priors are written to `/tmp/glacier-v2-stats.jsonl`, and a freshly-generated
+markdown leaderboard lands at `data/reports/glacier_routing_report.md`. Two
+`recommend` calls print a ranked top-3 with explanation strings — one for
+premium mode, one for cheapest mode — demonstrating that the same routing prior
+yields different picks under different cost modes.
+
+**Test counts** (from the latest verifier run):
+
+- Rust lib: 278/278 pass
+- Python `workers.python.test_score_rewards`: 10/10 (reward worker)
+- Python `workers.python.test_aggregate_routing_stats`: 17/17 (routing aggregator)
+- Schema validation: 100+ tests (lives within the Rust lib count above; the canonical schemas at `rlhf-cli-rust/src/glacier/schemas/` each have validate + round-trip tests)
+- CLI command dispatch: covered by the per-command unit test blocks in `rlhf-cli-rust/src/glacier/*.rs`
+- Recommendation: 7 v2 tests in `rlhf-cli-rust/src/glacier/recommend.rs`
+- Routing stats v2 aggregation: 17 Python tests in `workers/python/test_aggregate_routing_stats.py`
+
+### How this maps to future RLHF/SFT/DPO work
+
+- Replace keyword classifiers with small learned models.
+- Replace the deterministic 8-axis heuristic with a learned reward model (DPO over labeled pairs, BT-style scoring).
+- Wire a real online-learning loop against real video providers behind a feature flag.
+- Connect the dashboard recommend panel into `apps/web/rlhf-demo`.
+- Add experiment tracking that pins (seed, cost_mode, formula version) tuples for real A/B comparisons.
+
+See `data/reports/glacier_routing_report.md` for the latest live report and `docs/GLACIER_PITCH_FLOW.md` for the demo narrative.

@@ -150,4 +150,4 @@ Important: this is a deterministic heuristic, not a learned reward model. The ro
 
 
 ---
-_Generated 2026-05-29T08:29:59Z by workers/python/generate_report.py from db=state/glacier.db, seed=data/glacier/seed, scores=/tmp/glacier-v2-scores.jsonl, stats=/tmp/glacier-v2-stats.jsonl_
+_Generated 2026-05-29T08:38:24Z by workers/python/generate_report.py from db=state/glacier.db, seed=data/glacier/seed, scores=/tmp/glacier-v2-scores.jsonl, stats=/tmp/glacier-v2-stats.jsonl_
