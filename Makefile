@@ -246,3 +246,23 @@ test-python:
 	rlhf/.venv/bin/python -m unittest workers.python.test_score_rewards -v 2>&1 | tail -10
 	@# Routing aggregator tests
 	rlhf/.venv/bin/python -m unittest workers.python.test_aggregate_routing_stats -v 2>&1 | tail -10
+	@# SFT trainer stub tests (Phase 2 Step B1)
+	rlhf/.venv/bin/python -m unittest workers.python.test_train_sft -v 2>&1 | tail -10
+	@# DPO trainer stub tests (Phase 2 Step B2)
+	rlhf/.venv/bin/python -m unittest workers.python.test_train_dpo -v 2>&1 | tail -10
+	@# Eval stub tests (Phase 2 Step B3)
+	rlhf/.venv/bin/python -m unittest workers.python.test_eval_models -v 2>&1 | tail -10
+
+test-python-train-sft:
+	@if [ -x rlhf/.venv/bin/python ]; then \
+		rlhf/.venv/bin/python -m unittest workers.python.test_train_sft -v; \
+	else \
+		python3 -m unittest workers.python.test_train_sft -v; \
+	fi
+
+test-python-train-dpo:
+	@if [ -x rlhf/.venv/bin/python ]; then \
+		rlhf/.venv/bin/python -m unittest workers.python.test_train_dpo -v; \
+	else \
+		python3 -m unittest workers.python.test_train_dpo -v; \
+	fi

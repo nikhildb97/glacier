@@ -17,6 +17,34 @@ pub const ALLOWED_DIFFICULTIES: &[&str] = &["easy", "medium", "hard"];
 /// Allowed `source` values: how the case entered the eval set.
 pub const ALLOWED_SOURCES: &[&str] = &["human_curated", "synthetic", "regression_suite"];
 
+/// Allowed `cost_constraints.tier` values for Phase 2 cost-aware eval cases.
+pub const ALLOWED_COST_TIERS: &[&str] = &["cheapest", "balanced", "premium"];
+
+/// Allowed `quality_constraints.min_quality_tier` values.
+pub const ALLOWED_QUALITY_TIERS: &[&str] = &["low", "medium", "high", "premium"];
+
+/// Cost-side constraints a routing decision must satisfy for the eval case
+/// to be considered "passed". Added in Phase 2; all fields are optional and
+/// the struct itself is `Option<…>` on [`EvalCase`] for backward compat with
+/// pre-Phase-2 example JSONL files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CostConstraints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+}
+
+/// Quality-side constraints a routing decision must satisfy. Same Phase 2
+/// additive convention as [`CostConstraints`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct QualityConstraints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_quality_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_reward: Option<f64>,
+}
+
 /// One held-out evaluation case.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalCase {
@@ -30,6 +58,12 @@ pub struct EvalCase {
     pub difficulty: Option<String>,
     pub source: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_routing_behavior: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_constraints: Option<CostConstraints>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_constraints: Option<QualityConstraints>,
 }
 
 impl Default for EvalCase {
@@ -45,6 +79,9 @@ impl Default for EvalCase {
             difficulty: Some("medium".to_string()),
             source: "human_curated".to_string(),
             created_at: iso_now(),
+            expected_routing_behavior: None,
+            cost_constraints: None,
+            quality_constraints: None,
         }
     }
 }
@@ -81,6 +118,42 @@ impl Validate for EvalCase {
             .any(|m| m == &self.intended_winner)
         {
             errors.push("acceptable_alternatives: must not contain intended_winner".to_string());
+        }
+
+        if let Some(cc) = &self.cost_constraints {
+            if let Some(max_cost) = cc.max_cost {
+                if max_cost.is_nan() || max_cost < 0.0 {
+                    errors.push(format!(
+                        "cost_constraints.max_cost: must be >= 0, got {max_cost}"
+                    ));
+                }
+            }
+            if let Some(tier) = &cc.tier {
+                if !ALLOWED_COST_TIERS.iter().any(|a| a == tier) {
+                    errors.push(format!(
+                        "cost_constraints.tier: must be one of {:?}, got {tier:?}",
+                        ALLOWED_COST_TIERS
+                    ));
+                }
+            }
+        }
+
+        if let Some(qc) = &self.quality_constraints {
+            if let Some(tier) = &qc.min_quality_tier {
+                if !ALLOWED_QUALITY_TIERS.iter().any(|a| a == tier) {
+                    errors.push(format!(
+                        "quality_constraints.min_quality_tier: must be one of {:?}, got {tier:?}",
+                        ALLOWED_QUALITY_TIERS
+                    ));
+                }
+            }
+            if let Some(min_reward) = qc.min_reward {
+                if min_reward.is_nan() || !(0.0..=1.0).contains(&min_reward) {
+                    errors.push(format!(
+                        "quality_constraints.min_reward: must be in range [0, 1], got {min_reward}"
+                    ));
+                }
+            }
         }
 
         if errors.is_empty() {
@@ -177,5 +250,88 @@ mod tests {
         ] {
             assert!(wire.contains(key), "missing snake_case key {key} in {wire}");
         }
+    }
+
+    #[test]
+    fn validate_extended_fields_round_trip() {
+        let mut c = EvalCase::default();
+        c.expected_routing_behavior =
+            Some("must route to a premium-tier model with avg_latency < 90s".to_string());
+        c.cost_constraints = Some(CostConstraints {
+            max_cost: Some(0.20),
+            tier: Some("premium".to_string()),
+        });
+        c.quality_constraints = Some(QualityConstraints {
+            min_quality_tier: Some("high".to_string()),
+            min_reward: Some(0.75),
+        });
+        c.validate().expect("extended fields validate");
+        let wire = serde_json::to_string(&c).expect("serialize");
+        let back: EvalCase = serde_json::from_str(&wire).expect("deserialize");
+        assert_eq!(c, back);
+        assert!(wire.contains("\"expected_routing_behavior\""));
+        assert!(wire.contains("\"cost_constraints\""));
+        assert!(wire.contains("\"quality_constraints\""));
+        assert!(wire.contains("\"max_cost\""));
+        assert!(wire.contains("\"min_quality_tier\""));
+        assert!(wire.contains("\"min_reward\""));
+    }
+
+    #[test]
+    fn validate_invalid_cost_tier_rejected() {
+        let mut c = EvalCase::default();
+        c.cost_constraints = Some(CostConstraints {
+            max_cost: Some(0.10),
+            tier: Some("luxury".to_string()),
+        });
+        let errs = c.validate().expect_err("expected violation");
+        assert!(errs.iter().any(|e| e.starts_with("cost_constraints.tier:")));
+    }
+
+    #[test]
+    fn validate_existing_example_jsonl_still_parses() {
+        // Read the canonical fixture from disk to prove pre-Phase-2 records
+        // (without the three new fields) still deserialize and validate.
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = repo_root.join("data/glacier/evals/example-eval-case.jsonl");
+        let text = std::fs::read_to_string(&path).expect("fixture readable");
+        for (idx, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let rec: EvalCase = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("line {} parse: {e}", idx + 1));
+            rec.validate()
+                .unwrap_or_else(|v| panic!("line {} validate: {}", idx + 1, v.join("; ")));
+        }
+    }
+
+    #[test]
+    fn validate_min_reward_out_of_range_rejected() {
+        let mut c = EvalCase::default();
+        c.quality_constraints = Some(QualityConstraints {
+            min_quality_tier: None,
+            min_reward: Some(1.5),
+        });
+        let errs = c.validate().expect_err("expected violation");
+        assert!(errs
+            .iter()
+            .any(|e| e.starts_with("quality_constraints.min_reward:")));
+
+        let mut c2 = EvalCase::default();
+        c2.quality_constraints = Some(QualityConstraints {
+            min_quality_tier: Some("not-a-tier".to_string()),
+            min_reward: Some(-0.1),
+        });
+        let errs2 = c2.validate().expect_err("expected violations");
+        assert!(errs2
+            .iter()
+            .any(|e| e.starts_with("quality_constraints.min_quality_tier:")));
+        assert!(errs2
+            .iter()
+            .any(|e| e.starts_with("quality_constraints.min_reward:")));
     }
 }

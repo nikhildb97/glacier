@@ -160,6 +160,70 @@ enum Cmd {
         #[arg(long)]
         no_open: bool,
     },
+    /// Phase 2 RLHF: run eval cases over a `RoutingStats` JSONL and emit metrics.
+    Eval {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        stats: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Phase 2 RLHF: export a DPO preference-pair JSONL from `UserFeedback`.
+    ExportDpo {
+        #[arg(long, default_value = "data/glacier/seed/user_feedback.jsonl")]
+        user_feedback: PathBuf,
+        #[arg(long, default_value = "data/glacier/seed/runs.jsonl")]
+        runs: PathBuf,
+        #[arg(long, default_value = "data/glacier/seed/prompts.jsonl")]
+        prompts: PathBuf,
+        #[arg(long)]
+        recommendations: Option<PathBuf>,
+        #[arg(long, default_value = "data/glacier/training/dpo.jsonl")]
+        out: PathBuf,
+    },
+    /// Phase 2 RLHF: export an `EvalCase` JSONL from `OperatorFeedback`.
+    ExportEvals {
+        #[arg(long, default_value = "data/glacier/seed/operator_feedback.jsonl")]
+        operator_feedback: PathBuf,
+        #[arg(long, default_value = "data/glacier/seed/runs.jsonl")]
+        runs: PathBuf,
+        #[arg(long, default_value = "data/glacier/seed/prompts.jsonl")]
+        prompts: PathBuf,
+        #[arg(long, default_value = "data/glacier/seed/models.jsonl")]
+        models: PathBuf,
+        #[arg(long, default_value = "data/glacier/training/eval.jsonl")]
+        out: PathBuf,
+    },
+    /// Phase 2 RLHF: export an SFT JSONL from `OperatorFeedback` above `--min-score`.
+    ExportSft {
+        #[arg(long, default_value = "data/glacier/seed/operator_feedback.jsonl")]
+        operator_feedback: PathBuf,
+        #[arg(long, default_value = "data/glacier/seed/runs.jsonl")]
+        runs: PathBuf,
+        #[arg(long, default_value = "data/glacier/seed/prompts.jsonl")]
+        prompts: PathBuf,
+        #[arg(long, default_value = "data/glacier/seed/models.jsonl")]
+        models: PathBuf,
+        #[arg(long, default_value = "data/glacier/training/sft.jsonl")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0.80)]
+        min_score: f64,
+    },
+    /// Phase 2 RLHF: train a DPO preference model from a DPO JSONL.
+    TrainDpo {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Phase 2 RLHF: supervised fine-tune from an SFT JSONL.
+    TrainSft {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print a tight read-only status block for the local glacier state.
     Status,
     /// Validate every example-<schema>.jsonl under <dir> against its schema.
@@ -380,6 +444,50 @@ fn main() -> Result<()> {
             }
         },
         Cmd::Dashboard { port, no_open } => glacier::dashboard::run(&ctx, port, no_open),
+        Cmd::Eval {
+            dataset,
+            stats,
+            dry_run,
+        } => glacier::eval_phase2::run(&ctx, &dataset, &stats, dry_run),
+        Cmd::ExportDpo {
+            user_feedback,
+            runs,
+            prompts,
+            recommendations,
+            out,
+        } => glacier::export_dpo::run(
+            &ctx,
+            &user_feedback,
+            &runs,
+            &prompts,
+            recommendations.as_deref(),
+            &out,
+        ),
+        Cmd::ExportEvals {
+            operator_feedback,
+            runs,
+            prompts,
+            models,
+            out,
+        } => glacier::export_evals::run(&ctx, &operator_feedback, &runs, &prompts, &models, &out),
+        Cmd::ExportSft {
+            operator_feedback,
+            runs,
+            prompts,
+            models,
+            out,
+            min_score,
+        } => glacier::export_sft::run(
+            &ctx,
+            &operator_feedback,
+            &runs,
+            &prompts,
+            &models,
+            &out,
+            min_score,
+        ),
+        Cmd::TrainDpo { dataset, dry_run } => glacier::train_dpo::run(&ctx, &dataset, dry_run),
+        Cmd::TrainSft { dataset, dry_run } => glacier::train_sft::run(&ctx, &dataset, dry_run),
     }
 }
 

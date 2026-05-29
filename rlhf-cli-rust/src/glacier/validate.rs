@@ -9,10 +9,10 @@
 
 use crate::cmd::Ctx;
 use crate::glacier::schemas::{
-    eval::EvalCase, experiment::ExperimentMetadata, feedback::OperatorFeedback,
+    dpo::DpoExample, eval::EvalCase, experiment::ExperimentMetadata, feedback::OperatorFeedback,
     feedback::UserFeedback, generation_run::GenerationRun, provider_model::ProviderModel,
     recommendation::RecommendationResult, reward::RewardScore, routing::RoutingStats,
-    video_prompt::VideoPrompt, Validate,
+    sft::SftExample, video_prompt::VideoPrompt, Validate,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::de::DeserializeOwned;
@@ -35,13 +35,17 @@ pub fn run(ctx: &Ctx, dir: &Path, strict: bool) -> Result<()> {
 
     let mut paths = collect_example_jsonl(&abs_dir)
         .with_context(|| format!("walking {}", abs_dir.display()))?;
-    // Also pick up the canonical seed files written by `seed-demo-data`.
+    // Also pick up the canonical seed files written by `seed-demo-data`
+    // and the Phase 2 training/* files written by `glacier export-*`.
     for rel in [
         "seed/prompts.jsonl",
         "seed/models.jsonl",
         "seed/runs.jsonl",
         "seed/user_feedback.jsonl",
         "seed/operator_feedback.jsonl",
+        "training/sft.jsonl",
+        "training/dpo.jsonl",
+        "training/eval.jsonl",
     ] {
         let p = abs_dir.join(rel);
         if p.exists() {
@@ -128,6 +132,8 @@ pub(crate) enum SchemaKind {
     RecommendationResult,
     EvalCase,
     ExperimentMetadata,
+    SftExample,
+    DpoExample,
 }
 
 /// Map a bare filename (no directory) to its schema kind. Returns `None` if
@@ -143,7 +149,10 @@ pub(crate) fn schema_for_filename(filename: &str) -> Option<SchemaKind> {
         "example-routing-stats.jsonl" => Some(SchemaKind::RoutingStats),
         "example-recommendation-result.jsonl" => Some(SchemaKind::RecommendationResult),
         "example-eval-case.jsonl" => Some(SchemaKind::EvalCase),
+        "example-eval-case-extended.jsonl" => Some(SchemaKind::EvalCase),
         "example-experiment.jsonl" => Some(SchemaKind::ExperimentMetadata),
+        "example-sft-example.jsonl" => Some(SchemaKind::SftExample),
+        "example-dpo-example.jsonl" => Some(SchemaKind::DpoExample),
         _ => None,
     }
 }
@@ -159,6 +168,14 @@ pub(crate) fn schema_for_path(parent: &str, filename: &str) -> Option<SchemaKind
             "runs.jsonl" => return Some(SchemaKind::GenerationRun),
             "user_feedback.jsonl" => return Some(SchemaKind::UserFeedback),
             "operator_feedback.jsonl" => return Some(SchemaKind::OperatorFeedback),
+            _ => {}
+        }
+    }
+    if parent == "training" {
+        match filename {
+            "sft.jsonl" => return Some(SchemaKind::SftExample),
+            "dpo.jsonl" => return Some(SchemaKind::DpoExample),
+            "eval.jsonl" => return Some(SchemaKind::EvalCase),
             _ => {}
         }
     }
@@ -181,6 +198,8 @@ fn validate_file(path: &Path, kind: SchemaKind) -> Result<(usize, Vec<(usize, St
         SchemaKind::RecommendationResult => validate_lines::<RecommendationResult>(&text),
         SchemaKind::EvalCase => validate_lines::<EvalCase>(&text),
         SchemaKind::ExperimentMetadata => validate_lines::<ExperimentMetadata>(&text),
+        SchemaKind::SftExample => validate_lines::<SftExample>(&text),
+        SchemaKind::DpoExample => validate_lines::<DpoExample>(&text),
     };
     Ok(result)
 }
@@ -264,6 +283,33 @@ mod tests {
                 "expected {k} to map to a SchemaKind"
             );
         }
+    }
+
+    #[test]
+    fn schema_map_recognizes_training_files() {
+        assert_eq!(
+            schema_for_path("training", "sft.jsonl"),
+            Some(SchemaKind::SftExample)
+        );
+        assert_eq!(
+            schema_for_path("training", "dpo.jsonl"),
+            Some(SchemaKind::DpoExample)
+        );
+        assert_eq!(
+            schema_for_path("training", "eval.jsonl"),
+            Some(SchemaKind::EvalCase)
+        );
+        // Plain sft.jsonl outside training/ is still unknown.
+        assert_eq!(schema_for_path("misc", "sft.jsonl"), None);
+        // Phase 2 example-* names are mapped.
+        assert_eq!(
+            schema_for_filename("example-sft-example.jsonl"),
+            Some(SchemaKind::SftExample)
+        );
+        assert_eq!(
+            schema_for_filename("example-dpo-example.jsonl"),
+            Some(SchemaKind::DpoExample)
+        );
     }
 
     #[test]

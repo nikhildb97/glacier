@@ -17,6 +17,7 @@
 use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
 
+pub mod dpo;
 pub mod eval;
 pub mod experiment;
 pub mod feedback;
@@ -25,6 +26,7 @@ pub mod provider_model;
 pub mod recommendation;
 pub mod reward;
 pub mod routing;
+pub mod sft;
 pub mod video_prompt;
 
 /// Schema version embedded in every record's `schema_version` field by default.
@@ -109,6 +111,8 @@ macro_rules! id_newtype {
 
 id_newtype!(PromptId);
 id_newtype!(RunId);
+id_newtype!(SftId);
+id_newtype!(DpoId);
 id_newtype!(ModelId);
 id_newtype!(FeedbackId);
 id_newtype!(RewardId);
