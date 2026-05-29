@@ -22,15 +22,23 @@ pub struct GenerationRun {
     pub schema_version: String,
     pub run_id: RunId,
     pub prompt_id: PromptId,
+    #[serde(alias = "selected_model_id")]
     pub model_id: ModelId,
     pub mock_video_url: Option<String>,
     pub cost: f64,
     pub latency_ms: f64,
     pub quality: f64,
+    #[serde(alias = "status")]
     pub outcome: String,
     pub failure_reason: Option<String>,
     pub reward: Option<f64>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_model_ids: Vec<ModelId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mock_output_summary: Option<String>,
 }
 
 impl Default for GenerationRun {
@@ -51,6 +59,9 @@ impl Default for GenerationRun {
             failure_reason: None,
             reward: None,
             created_at: iso_now(),
+            intent: None,
+            candidate_model_ids: vec![],
+            mock_output_summary: None,
         }
     }
 }
@@ -99,6 +110,17 @@ impl Validate for GenerationRun {
             if self.mock_video_url.is_some() {
                 errors.push("mock_video_url: must be None when outcome=\"failure\"".to_string());
             }
+        }
+
+        // Soft-skip when empty (back-compat). When the candidate set is
+        // present, the chosen model_id must appear in it.
+        if !self.candidate_model_ids.is_empty()
+            && !self.candidate_model_ids.iter().any(|c| c == &self.model_id)
+        {
+            errors.push(format!(
+                "model_id: chosen {:?} must appear in candidate_model_ids",
+                self.model_id.0
+            ));
         }
 
         if errors.is_empty() {
@@ -186,11 +208,71 @@ mod tests {
     }
 
     #[test]
+    fn validate_candidate_must_contain_chosen() {
+        let mut r = GenerationRun::default();
+        // Chosen model_id is "fal_kling_video"; candidates are different.
+        r.candidate_model_ids = vec![
+            ModelId::new("replicate_veo_lite"),
+            ModelId::new("runpod_wan_budget"),
+        ];
+        let errs = r.validate().expect_err("expected violation");
+        assert!(errs.iter().any(
+            |e| e.starts_with("model_id:") && e.contains("must appear in candidate_model_ids")
+        ));
+
+        // Empty vec is soft-skipped (back-compat).
+        r.candidate_model_ids = vec![];
+        assert!(r.validate().is_ok());
+
+        // When chosen is present in the set, validate passes.
+        r.candidate_model_ids = vec![
+            ModelId::new("fal_kling_video"),
+            ModelId::new("runpod_wan_budget"),
+        ];
+        assert!(r.validate().is_ok());
+    }
+
+    #[test]
     fn json_round_trip() {
         let r = GenerationRun::default();
         let wire = serde_json::to_string(&r).expect("serialize");
         let back: GenerationRun = serde_json::from_str(&wire).expect("deserialize");
         assert_eq!(r, back);
+    }
+
+    #[test]
+    fn json_round_trip_with_new_fields() {
+        let mut r = GenerationRun::default();
+        r.intent = Some("crisp espresso pour with steam".to_string());
+        r.candidate_model_ids = vec![
+            ModelId::new("fal_kling_video"),
+            ModelId::new("replicate_veo_lite"),
+        ];
+        r.mock_output_summary = Some("6-second vertical clip with slow-motion steam".to_string());
+        let wire = serde_json::to_string(&r).expect("serialize");
+        let back: GenerationRun = serde_json::from_str(&wire).expect("deserialize");
+        assert_eq!(r, back);
+    }
+
+    #[test]
+    fn serde_alias_selected_model_id_parses() {
+        let line = r#"{
+            "schema_version":"v1",
+            "run_id":"01HZX2Y3K4M5N6P7Q8R9S0T1V2",
+            "prompt_id":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "selected_model_id":"alias_model",
+            "mock_video_url":"mock://alias_model/x.mp4",
+            "cost":10.0,
+            "latency_ms":5000.0,
+            "quality":8.0,
+            "status":"success",
+            "failure_reason":null,
+            "reward":null,
+            "created_at":"2026-05-29T00:00:00.000Z"
+        }"#;
+        let r: GenerationRun = serde_json::from_str(line).expect("parse aliases");
+        assert_eq!(r.model_id.as_str(), "alias_model");
+        assert_eq!(r.outcome, "success");
     }
 
     #[test]
@@ -212,6 +294,29 @@ mod tests {
             "\"created_at\"",
         ] {
             assert!(wire.contains(key), "missing snake_case key {key} in {wire}");
+        }
+    }
+
+    #[test]
+    fn existing_example_jsonl_still_parses() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let path = repo_root.join("data/glacier/runs/example-generation-run.jsonl");
+        let contents = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 3, "expected 3 example records");
+        for (i, line) in lines.iter().enumerate() {
+            let r: GenerationRun =
+                serde_json::from_str(line).unwrap_or_else(|e| panic!("parse line {}: {e}", i + 1));
+            r.validate()
+                .unwrap_or_else(|v| panic!("validate line {}: {}", i + 1, v.join("; ")));
+            // New fields default to None / empty when absent.
+            assert!(r.intent.is_none());
+            assert!(r.candidate_model_ids.is_empty());
+            assert!(r.mock_output_summary.is_none());
         }
     }
 }

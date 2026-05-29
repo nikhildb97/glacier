@@ -13,6 +13,7 @@ pub mod recommend;
 pub mod report;
 pub mod schemas;
 pub mod score_rewards;
+pub mod seed_demo_data;
 pub mod status;
 pub mod update_routing_stats;
 pub mod use_case_heuristic;

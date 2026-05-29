@@ -35,6 +35,13 @@ pub fn run(ctx: &Ctx, dir: &Path, strict: bool) -> Result<()> {
 
     let mut paths = collect_example_jsonl(&abs_dir)
         .with_context(|| format!("walking {}", abs_dir.display()))?;
+    // Also pick up the three canonical seed files written by `seed-demo-data`.
+    for rel in ["seed/prompts.jsonl", "seed/models.jsonl", "seed/runs.jsonl"] {
+        let p = abs_dir.join(rel);
+        if p.exists() {
+            paths.push(p);
+        }
+    }
     paths.sort();
 
     let mut total_files = 0_usize;
@@ -52,8 +59,13 @@ pub fn run(ctx: &Ctx, dir: &Path, strict: bool) -> Result<()> {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
+        let parent_name = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
 
-        match schema_for_filename(filename) {
+        match schema_for_path(parent_name, filename) {
             None => {
                 println!("[skip] {} (unknown schema)", rel);
                 if strict {
@@ -128,6 +140,21 @@ pub(crate) fn schema_for_filename(filename: &str) -> Option<SchemaKind> {
         "example-experiment.jsonl" => Some(SchemaKind::ExperimentMetadata),
         _ => None,
     }
+}
+
+/// Map a `(parent_dirname, filename)` pair to a schema kind. Extends
+/// [`schema_for_filename`] with the three `seed/{prompts,models,runs}.jsonl`
+/// files written by `glacier seed-demo-data`.
+pub(crate) fn schema_for_path(parent: &str, filename: &str) -> Option<SchemaKind> {
+    if parent == "seed" {
+        match filename {
+            "prompts.jsonl" => return Some(SchemaKind::VideoPrompt),
+            "models.jsonl" => return Some(SchemaKind::ProviderModel),
+            "runs.jsonl" => return Some(SchemaKind::GenerationRun),
+            _ => {}
+        }
+    }
+    schema_for_filename(filename)
 }
 
 /// Dispatch to the correct generic helper per schema kind. Returns
@@ -229,6 +256,24 @@ mod tests {
                 "expected {k} to map to a SchemaKind"
             );
         }
+    }
+
+    #[test]
+    fn schema_map_recognizes_seed_files() {
+        assert_eq!(
+            schema_for_path("seed", "prompts.jsonl"),
+            Some(SchemaKind::VideoPrompt)
+        );
+        assert_eq!(
+            schema_for_path("seed", "models.jsonl"),
+            Some(SchemaKind::ProviderModel)
+        );
+        assert_eq!(
+            schema_for_path("seed", "runs.jsonl"),
+            Some(SchemaKind::GenerationRun)
+        );
+        // Plain prompts.jsonl outside seed/ is still unknown.
+        assert_eq!(schema_for_path("prompts", "prompts.jsonl"), None);
     }
 
     #[test]

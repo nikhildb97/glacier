@@ -53,6 +53,13 @@ enum Cmd {
     },
     /// Compute composite rewards from feedback + run telemetry.
     ScoreRewards,
+    /// Generate a deterministic hand-crafted demo dataset (prompts + models + runs).
+    SeedDemoData {
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
     /// Roll mock_runs into per-(model, use_case) priors with drift windows.
     UpdateRoutingStats {
         #[arg(long)]
@@ -135,6 +142,13 @@ fn main() -> Result<()> {
         }
         Cmd::IngestFeedback { from } => glacier::ingest_feedback::run(&ctx, &from),
         Cmd::ScoreRewards => glacier::score_rewards::run(&ctx),
+        Cmd::SeedDemoData { output_dir, force } => glacier::seed_demo_data::run(
+            &ctx,
+            output_dir
+                .unwrap_or_else(|| PathBuf::from("data/glacier/seed"))
+                .as_path(),
+            force,
+        ),
         Cmd::UpdateRoutingStats { simulated_now } => {
             let sim = simulated_now
                 .as_deref()
