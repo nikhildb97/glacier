@@ -145,9 +145,20 @@ enum Cmd {
         out: Option<PathBuf>,
     },
     /// Reports: leaderboard markdown / standalone HTML.
+    ///
+    /// Run with no subcommand to invoke the Python markdown report generator
+    /// at `workers/python/generate_report.py` (writes to
+    /// `data/reports/glacier_routing_report.md` by default).
     Report {
         #[command(subcommand)]
-        sub: ReportSub,
+        sub: Option<ReportSub>,
+    },
+    /// Launch the Streamlit demo dashboard at http://localhost:<port>.
+    Dashboard {
+        #[arg(long, default_value_t = 8501)]
+        port: u16,
+        #[arg(long)]
+        no_open: bool,
     },
     /// Print a tight read-only status block for the local glacier state.
     Status,
@@ -340,7 +351,8 @@ fn main() -> Result<()> {
         Cmd::Status => glacier::status::run(&ctx),
         Cmd::Validate { dir, strict } => glacier::validate::run(&ctx, &dir, strict),
         Cmd::Report { sub } => match sub {
-            ReportSub::Leaderboard { use_case, since } => {
+            None => run_python_report(&ctx),
+            Some(ReportSub::Leaderboard { use_case, since }) => {
                 let since = since
                     .as_deref()
                     .map(|s| {
@@ -351,11 +363,11 @@ fn main() -> Result<()> {
                     .map_err(|e| anyhow::anyhow!("invalid --since: {}", e))?;
                 glacier::report::leaderboard(&ctx, use_case.as_deref(), since)
             }
-            ReportSub::Html {
+            Some(ReportSub::Html {
                 out,
                 use_case,
                 since,
-            } => {
+            }) => {
                 let since = since
                     .as_deref()
                     .map(|s| {
@@ -367,5 +379,45 @@ fn main() -> Result<()> {
                 glacier::report::html(&ctx, use_case.as_deref(), since, out)
             }
         },
+        Cmd::Dashboard { port, no_open } => glacier::dashboard::run(&ctx, port, no_open),
     }
+}
+
+/// Invoke the Python markdown report generator. Streams its stdout/stderr to
+/// the user's terminal and prints the absolute path of the written report.
+fn run_python_report(ctx: &rlhf_cli_rust::cmd::Ctx) -> Result<()> {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    let venv_py = ctx.root.join("rlhf/.venv/bin/python");
+    let py = if venv_py.exists() {
+        venv_py
+    } else {
+        PathBuf::from("python3")
+    };
+    let script = ctx.root.join("workers/python/generate_report.py");
+    if !script.exists() {
+        bail!("report generator not found at {}", script.display());
+    }
+    let out = ctx.root.join("data/reports/glacier_routing_report.md");
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let status = Command::new(&py)
+        .arg(&script)
+        .arg("--out")
+        .arg(&out)
+        .arg("--include-recommendations")
+        .current_dir(&ctx.root)
+        .env("PYTHONPATH", ctx.root.to_string_lossy().to_string())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()?;
+    if !status.success() {
+        bail!("generate_report.py exited with {:?}", status.code());
+    }
+    let abs = std::fs::canonicalize(&out).unwrap_or(out);
+    println!("{}", abs.display());
+    Ok(())
 }

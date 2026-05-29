@@ -2,6 +2,7 @@
 //! shares the same crate infrastructure (`db`, `paths`, `launcher`, `events`).
 //! See `docs/RLHF_CLI_DEMO.md` and the project plan for the full 8-command flow.
 
+pub mod dashboard;
 pub mod feedback_cli;
 pub mod feedback_parser;
 pub mod generate_mock_runs;
