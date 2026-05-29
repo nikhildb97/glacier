@@ -9,6 +9,7 @@ pub mod ingest_feedback;
 pub mod init;
 pub mod recommend;
 pub mod report;
+pub mod schemas;
 pub mod score_rewards;
 pub mod update_routing_stats;
 pub mod use_case_heuristic;
