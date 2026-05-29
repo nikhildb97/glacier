@@ -1,0 +1,5 @@
+chosen: runpod_wan_budget (Wan Worker Budget) for use_case=character_animation
+reason: avg_reward=0.7215, count=2, drift=0.1220, effective_beta=0.1024, uncertainty=0.8971, ucb=0.8134
+fallback: fal_fast_reel (Fast Reel Gen), ucb=0.7058
+confidence: 0.1323
+policy: ucb1+drift

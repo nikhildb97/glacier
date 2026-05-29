@@ -116,12 +116,103 @@ CREATE TABLE IF NOT EXISTS labels (
 CREATE INDEX IF NOT EXISTS labels_prompt_idx ON labels(prompt_id);
 "#;
 
+/// Glacier video-routing schema: prompts, mock_runs, feedback, model_priors, recommendations.
+/// Lives alongside the existing RLHF training schema in the same `state/glacier.db`.
+/// Applied unconditionally; all blocks are `CREATE TABLE IF NOT EXISTS` so re-runs are no-ops.
+pub const SCHEMA_GLACIER: &str = r#"
+CREATE TABLE IF NOT EXISTS prompts (
+    id              TEXT PRIMARY KEY,           -- sha256 of trimmed prompt text
+    prompt          TEXT NOT NULL,
+    use_case        TEXT,
+    features        TEXT,                       -- json blob of extracted features
+    source          TEXT,                       -- import source path / tag
+    imported_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mock_runs (
+    run_id          TEXT PRIMARY KEY,           -- ULID
+    prompt_id       TEXT NOT NULL,
+    model_id        TEXT NOT NULL,
+    mock_video_url  TEXT,
+    cost            REAL,
+    latency_ms      REAL,
+    quality         REAL,
+    reliability_ok  INTEGER NOT NULL,
+    reward          REAL,
+    created_at      TEXT NOT NULL,
+    UNIQUE(prompt_id, model_id),
+    FOREIGN KEY (prompt_id) REFERENCES prompts(id)
+);
+CREATE INDEX IF NOT EXISTS mock_runs_prompt_idx ON mock_runs(prompt_id);
+CREATE INDEX IF NOT EXISTS mock_runs_model_idx ON mock_runs(model_id);
+
+CREATE TABLE IF NOT EXISTS feedback (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id          TEXT NOT NULL,
+    rlhf_comment    TEXT,
+    rlhf_score      REAL,
+    rating          INTEGER,
+    source          TEXT,                       -- e.g. 'fixture', 'cli', 'web'
+    created_at      TEXT NOT NULL,
+    UNIQUE(run_id, source),
+    FOREIGN KEY (run_id) REFERENCES mock_runs(run_id)
+);
+CREATE INDEX IF NOT EXISTS feedback_run_idx ON feedback(run_id);
+
+CREATE TABLE IF NOT EXISTS model_priors (
+    model_id              TEXT NOT NULL,
+    use_case              TEXT NOT NULL,         -- '__base__' for bootstrap seed rows
+    avg_reward            REAL,
+    count                 INTEGER NOT NULL DEFAULT 0,
+    variance              REAL,
+    recent_window_mean    REAL,
+    baseline_window_mean  REAL,
+    drift_score           REAL,
+    base_cost             REAL,
+    base_latency_ms       REAL,
+    base_quality          REAL,
+    base_reliability      REAL,
+    name                  TEXT,
+    updated_at            TEXT,
+    PRIMARY KEY (model_id, use_case)
+);
+
+CREATE TABLE IF NOT EXISTS recommendations (
+    rec_id              TEXT PRIMARY KEY,         -- ULID
+    prompt              TEXT NOT NULL,
+    use_case            TEXT,
+    chosen_model_id     TEXT NOT NULL,
+    fallback_model_id   TEXT,
+    confidence          REAL,
+    explanation         TEXT,
+    created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS recommendations_created_idx ON recommendations(created_at DESC);
+"#;
+
+/// Bootstrap rows for `model_priors` covering the 5 video models. Values copied from
+/// `db/seeds/001_seed.sql::INSERT INTO model_registry`. `use_case='__base__'` marks these
+/// as catalog defaults; per-use-case rows are written by `update-routing-stats` once feedback
+/// arrives. `INSERT OR IGNORE` keeps re-init idempotent.
+const SEED_GLACIER_MODEL_PRIORS: &str = r#"
+INSERT OR IGNORE INTO model_priors
+    (model_id, use_case, base_cost, base_latency_ms, base_quality, base_reliability, name, count)
+VALUES
+    ('fal_kling_video',     '__base__', 72.0,  90000.0,  8.7, 0.94, 'Kling Video 1',      0),
+    ('replicate_veo_lite',  '__base__', 98.0,  125000.0, 9.1, 0.90, 'Veo Lite',           0),
+    ('runpod_wan_budget',   '__base__', 41.0,  165000.0, 7.4, 0.86, 'Wan Worker Budget',  0),
+    ('fal_fast_reel',       '__base__', 79.0,  60000.0,  8.0, 0.88, 'Fast Reel Gen',      0),
+    ('replicate_animatrix', '__base__', 65.0,  110000.0, 8.3, 0.82, 'Animatrix Stylized', 0);
+"#;
+
 pub fn open(db_path: &Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let conn = Connection::open(db_path)?;
     conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(SCHEMA_GLACIER)?;
+    conn.execute_batch(SEED_GLACIER_MODEL_PRIORS)?;
     apply_migrations(&conn)?;
     Ok(conn)
 }
@@ -140,11 +231,7 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
     add_if_missing("labels", "reason", "reason TEXT")?;
     add_if_missing("labels", "category", "category TEXT")?;
     add_if_missing("labels", "ideal_response", "ideal_response TEXT")?;
-    add_if_missing(
-        "labels",
-        "usage",
-        "usage TEXT NOT NULL DEFAULT 'training'",
-    )?;
+    add_if_missing("labels", "usage", "usage TEXT NOT NULL DEFAULT 'training'")?;
     // datasets: lineage + reviewer notes added in v0.3.
     add_if_missing("datasets", "source", "source TEXT")?;
     add_if_missing("datasets", "notes", "notes TEXT")?;
@@ -157,8 +244,16 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
     )?;
     add_if_missing("datasets", "split", "split TEXT")?;
     // jobs: retry budget added in v0.4.
-    add_if_missing("jobs", "max_retries", "max_retries INTEGER NOT NULL DEFAULT 0")?;
-    add_if_missing("jobs", "retries_used", "retries_used INTEGER NOT NULL DEFAULT 0")?;
+    add_if_missing(
+        "jobs",
+        "max_retries",
+        "max_retries INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_if_missing(
+        "jobs",
+        "retries_used",
+        "retries_used INTEGER NOT NULL DEFAULT 0",
+    )?;
     // runs: experiment provenance added in v0.5.
     add_if_missing("runs", "git_commit", "git_commit TEXT")?;
     // models: registry workflow added in v0.6.

@@ -1,0 +1,170 @@
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand};
+use rlhf_cli_rust::{cmd, glacier, paths};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "glacier",
+    about = "Glacier video-routing RLHF CLI (local-first, SQLite-backed)",
+    version
+)]
+struct Cli {
+    /// Path to repo root (defaults to current dir or $GLACIER_ROOT).
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Initialize state/glacier.db schema + artifacts/glacier tree.
+    Init,
+    /// Import a JSONL of prompts into the prompts table.
+    ImportPrompts {
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Generate deterministic mock runs across the 5-model catalog.
+    GenerateMockRuns {
+        #[arg(long)]
+        all_prompts: bool,
+        #[arg(long)]
+        prompt_id: Option<String>,
+    },
+    /// Ingest a JSONL of feedback rows referencing existing mock runs.
+    IngestFeedback {
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Compute composite rewards from feedback + run telemetry.
+    ScoreRewards,
+    /// Roll mock_runs into per-(model, use_case) priors with drift windows.
+    UpdateRoutingStats {
+        #[arg(long)]
+        simulated_now: Option<String>,
+    },
+    /// Pick the best model for a prompt via UCB + drift adjustment.
+    Recommend {
+        prompt: String,
+        #[arg(long)]
+        use_case: Option<String>,
+        #[arg(long)]
+        simulated_now: Option<String>,
+    },
+    /// Reports: leaderboard markdown / standalone HTML.
+    Report {
+        #[command(subcommand)]
+        sub: ReportSub,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReportSub {
+    /// Markdown leaderboard of model_priors ordered by avg_reward.
+    Leaderboard {
+        /// Scope the output to a single use_case section.
+        #[arg(long)]
+        use_case: Option<String>,
+        /// Prepend a Δ Avg column comparing now vs the snapshot at/just before <ISO8601>.
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// Standalone HTML report written to artifacts/glacier/reports/.
+    Html {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Scope the output to a single use_case section.
+        #[arg(long)]
+        use_case: Option<String>,
+        /// Prepend a Δ Avg column comparing now vs the snapshot at/just before <ISO8601>.
+        #[arg(long)]
+        since: Option<String>,
+    },
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+    let root = paths::resolve_root(cli.root.as_deref())?;
+    let ctx = cmd::Ctx::new(root)?;
+
+    match cli.command {
+        Cmd::Init => glacier::init::run(&ctx),
+        Cmd::ImportPrompts { from } => glacier::import_prompts::run(&ctx, &from),
+        Cmd::GenerateMockRuns {
+            all_prompts,
+            prompt_id,
+        } => {
+            let selector = match (all_prompts, prompt_id) {
+                (true, None) => glacier::generate_mock_runs::Selector::All,
+                (false, Some(id)) => glacier::generate_mock_runs::Selector::Prompt(id),
+                _ => bail!("specify exactly one of --all-prompts or --prompt-id"),
+            };
+            glacier::generate_mock_runs::run(&ctx, selector)
+        }
+        Cmd::IngestFeedback { from } => glacier::ingest_feedback::run(&ctx, &from),
+        Cmd::ScoreRewards => glacier::score_rewards::run(&ctx),
+        Cmd::UpdateRoutingStats { simulated_now } => {
+            let sim = simulated_now
+                .as_deref()
+                .map(|s| {
+                    chrono::DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&chrono::Utc))
+                })
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("invalid --simulated-now: {}", e))?;
+            glacier::update_routing_stats::run(&ctx, sim)
+        }
+        Cmd::Recommend {
+            prompt,
+            use_case,
+            simulated_now,
+        } => {
+            let sim = simulated_now
+                .as_deref()
+                .map(|s| {
+                    chrono::DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&chrono::Utc))
+                })
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("invalid --simulated-now: {}", e))?;
+            glacier::recommend::run(&ctx, &prompt, use_case.as_deref(), sim)
+        }
+        Cmd::Report { sub } => match sub {
+            ReportSub::Leaderboard { use_case, since } => {
+                let since = since
+                    .as_deref()
+                    .map(|s| {
+                        chrono::DateTime::parse_from_rfc3339(s)
+                            .map(|d| d.with_timezone(&chrono::Utc))
+                    })
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("invalid --since: {}", e))?;
+                glacier::report::leaderboard(&ctx, use_case.as_deref(), since)
+            }
+            ReportSub::Html {
+                out,
+                use_case,
+                since,
+            } => {
+                let since = since
+                    .as_deref()
+                    .map(|s| {
+                        chrono::DateTime::parse_from_rfc3339(s)
+                            .map(|d| d.with_timezone(&chrono::Utc))
+                    })
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("invalid --since: {}", e))?;
+                glacier::report::html(&ctx, use_case.as_deref(), since, out)
+            }
+        },
+    }
+}

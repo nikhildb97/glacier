@@ -150,7 +150,8 @@ fn show(ctx: &Ctx, id_in: &str) -> Result<()> {
     }
 
     // Hyperparams.
-    let mut hp_stmt = conn.prepare("SELECT key, value FROM hyperparams WHERE run_id=?1 ORDER BY key")?;
+    let mut hp_stmt =
+        conn.prepare("SELECT key, value FROM hyperparams WHERE run_id=?1 ORDER BY key")?;
     let hparams: Vec<(String, String)> = hp_stmt
         .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
@@ -198,7 +199,8 @@ fn show(ctx: &Ctx, id_in: &str) -> Result<()> {
                 "| `{}` | {} | {} |",
                 short(&eid),
                 acc.map(|v| format!("{v:.4}")).unwrap_or_else(|| "—".into()),
-                top1.map(|v| format!("{v:.4}")).unwrap_or_else(|| "—".into()),
+                top1.map(|v| format!("{v:.4}"))
+                    .unwrap_or_else(|| "—".into()),
             );
         }
     }
@@ -228,12 +230,16 @@ fn compare(ctx: &Ctx, a_in: &str, b_in: &str) -> Result<()> {
 
     let mut stmt_a = conn.prepare("SELECT key, value FROM hyperparams WHERE run_id=?1")?;
     let hp_a: BTreeMap<String, String> = stmt_a
-        .query_map([&a], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([&a], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
         .collect::<std::result::Result<_, _>>()?;
     drop(stmt_a);
     let mut stmt_b = conn.prepare("SELECT key, value FROM hyperparams WHERE run_id=?1")?;
     let hp_b: BTreeMap<String, String> = stmt_b
-        .query_map([&b], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([&b], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
         .collect::<std::result::Result<_, _>>()?;
     drop(stmt_b);
     let all_keys: std::collections::BTreeSet<&String> = hp_a.keys().chain(hp_b.keys()).collect();
@@ -257,7 +263,8 @@ fn compare(ctx: &Ctx, a_in: &str, b_in: &str) -> Result<()> {
     }
 
     // Metric comparison — latest value per metric name on each run.
-    let mut metric_stmt = conn.prepare("SELECT DISTINCT name FROM metrics WHERE run_id IN (?1, ?2)")?;
+    let mut metric_stmt =
+        conn.prepare("SELECT DISTINCT name FROM metrics WHERE run_id IN (?1, ?2)")?;
     let metric_names: std::collections::BTreeSet<String> = metric_stmt
         .query_map((&a, &b), |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<_, _>>()?;
@@ -311,11 +318,35 @@ fn summary(ctx: &Ctx, last: usize) -> Result<()> {
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows: Vec<(
-        String, String, String, String, Option<String>,
-        Option<String>, Option<String>, Option<String>, Option<String>,
-        Option<String>, Option<f64>, i64,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<f64>,
+        i64,
     )> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)))?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+            ))
+        })?
         .collect::<std::result::Result<_, _>>()?;
     println!("# Experiment summary\n");
     println!("| Run | Kind | Status | Started | Git | Base | Dataset | LR | Epochs | Tag | Best acc | Failures |");
@@ -330,7 +361,9 @@ fn summary(ctx: &Ctx, last: usize) -> Result<()> {
             dataset.as_deref().unwrap_or("—"),
             lr.as_deref().unwrap_or("—"),
             epochs.as_deref().unwrap_or("—"),
-            tag.as_deref().map(|t| format!("`{t}`")).unwrap_or_else(|| "—".into()),
+            tag.as_deref()
+                .map(|t| format!("`{t}`"))
+                .unwrap_or_else(|| "—".into()),
             acc.map(|v| format!("{v:.4}")).unwrap_or_else(|| "—".into()),
             failures,
         );
@@ -378,7 +411,10 @@ fn failures(ctx: &Ctx, id_in: &str, last: usize) -> Result<()> {
     Ok(())
 }
 
-fn latest_metrics(conn: &rusqlite::Connection, id: &str) -> Result<Vec<(String, f64, Option<i64>)>> {
+fn latest_metrics(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<Vec<(String, f64, Option<i64>)>> {
     let mut stmt = conn.prepare(
         "SELECT m1.name, m1.value, m1.step
          FROM metrics m1

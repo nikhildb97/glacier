@@ -32,6 +32,8 @@ state/glacier.db-shm
 state/backups/
 artifacts/runs/
 artifacts/models/
+artifacts/glacier/runs/
+artifacts/glacier/reports/
 data/raw/
 data/labeled/
 data/splits/

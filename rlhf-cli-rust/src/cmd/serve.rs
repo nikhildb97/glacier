@@ -67,7 +67,10 @@ fn dashboard(ctx: &Ctx, port: u16, python: Option<PathBuf>) -> Result<()> {
 
 fn reward(ctx: &Ctx, host: &str, port: u16, python: Option<PathBuf>) -> Result<()> {
     let py = launcher::resolve_python(ctx, python);
-    println!("starting reward server: {} -m uvicorn rlhf.server:app --host {host} --port {port}", py.display());
+    println!(
+        "starting reward server: {} -m uvicorn rlhf.server:app --host {host} --port {port}",
+        py.display()
+    );
     let status = Command::new(&py)
         .arg("-m")
         .arg("uvicorn")
@@ -92,7 +95,11 @@ fn online(ctx: &Ctx, python: Option<PathBuf>) -> Result<()> {
     if !script.exists() {
         return Err(anyhow!("script not found: {}", script.display()));
     }
-    println!("starting online updater: {} {}", py.display(), script.display());
+    println!(
+        "starting online updater: {} {}",
+        py.display(),
+        script.display()
+    );
     let status = Command::new(&py)
         .arg(&script)
         .current_dir(&ctx.root)

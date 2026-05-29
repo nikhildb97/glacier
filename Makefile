@@ -148,3 +148,15 @@ docker-shell:
 TASK ?= --help
 docker-run-task:
 	docker compose run --rm rlhf-worker rlhf $(TASK)
+
+# ── Glacier video-routing CLI smoke (local-first, SQLite-backed) ─────────────
+# End-to-end loop: init → import-prompts → generate-mock-runs → ingest-feedback
+# → score-rewards → update-routing-stats → recommend × 5 → report.
+# No Postgres, no Redis, no paid APIs. See docs/GLACIER_CLI.md.
+.PHONY: glacier-smoke glacier-smoke-clean
+
+glacier-smoke:
+	@./scripts/glacier_smoke.sh
+
+glacier-smoke-clean:
+	@./scripts/glacier_smoke.sh --clean

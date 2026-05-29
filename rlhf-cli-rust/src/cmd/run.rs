@@ -54,14 +54,19 @@ pub fn dispatch(ctx: &Ctx, cmd: RunCmd) -> Result<()> {
         RunCmd::Cancel { id } => cancel(ctx, &id),
         RunCmd::Retry { id, lane } => retry(ctx, &id, lane.as_deref(), false),
         RunCmd::Resume { id, lane } => retry(ctx, &id, lane.as_deref(), true),
-        RunCmd::Gc { older_than, dry_run } => gc(ctx, older_than, dry_run),
+        RunCmd::Gc {
+            older_than,
+            dry_run,
+        } => gc(ctx, older_than, dry_run),
     }
 }
 
 fn retry(ctx: &Ctx, id_in: &str, lane_override: Option<&str>, resume: bool) -> Result<()> {
     let parent_id = resolve_id(ctx, id_in)?;
     let conn = ctx.db()?;
-    let kind: String = conn.query_row("SELECT kind FROM runs WHERE id=?1", [&parent_id], |r| r.get(0))?;
+    let kind: String = conn.query_row("SELECT kind FROM runs WHERE id=?1", [&parent_id], |r| {
+        r.get(0)
+    })?;
     if resume && !matches!(kind.as_str(), "sft" | "dpo") {
         return Err(anyhow!(
             "resume is only meaningful for sft/dpo runs; got kind={kind}. Use `run retry` instead."
@@ -101,7 +106,10 @@ fn retry(ctx: &Ctx, id_in: &str, lane_override: Option<&str>, resume: bool) -> R
     // Snapshot a new run that inherits the (possibly-mutated) spec.
     let note = if resume { "resume of" } else { "retry of" };
     let new_id = enqueue_inherited(ctx, &conn, &parent_id, lane_override, spec, note)?;
-    println!("{} {parent_id} -> new run {new_id}", if resume { "resume" } else { "retry" });
+    println!(
+        "{} {parent_id} -> new run {new_id}",
+        if resume { "resume" } else { "retry" }
+    );
     Ok(())
 }
 
@@ -201,7 +209,10 @@ pub fn resolve_id(ctx: &Ctx, id_or_prefix: &str) -> Result<String> {
     match ids.len() {
         0 => Err(anyhow!("no run matching '{id_or_prefix}'")),
         1 => Ok(ids.into_iter().next().unwrap()),
-        _ => Err(anyhow!("'{id_or_prefix}' matches {} runs; be more specific", ids.len())),
+        _ => Err(anyhow!(
+            "'{id_or_prefix}' matches {} runs; be more specific",
+            ids.len()
+        )),
     }
 }
 
@@ -270,7 +281,10 @@ fn show(ctx: &Ctx, id_in: &str) -> Result<()> {
     println!("status       {}", row.1);
     println!("started_at   {}", row.6);
     println!("ended_at     {}", row.4.unwrap_or_else(|| "-".into()));
-    println!("exit_code    {}", row.5.map(|x| x.to_string()).unwrap_or_else(|| "-".into()));
+    println!(
+        "exit_code    {}",
+        row.5.map(|x| x.to_string()).unwrap_or_else(|| "-".into())
+    );
     println!("parent_run   {}", row.7.unwrap_or_else(|| "-".into()));
     println!("config       {}", row.2);
     println!("artifacts    {}", row.3);
@@ -283,7 +297,10 @@ fn show(ctx: &Ctx, id_in: &str) -> Result<()> {
     if !metrics.is_empty() {
         println!("\nmetrics (latest 20):");
         for (name, value, step) in metrics {
-            println!("  {name:<24} {value:>10.4}  step={}", step.map(|x| x.to_string()).unwrap_or_else(|| "-".into()));
+            println!(
+                "  {name:<24} {value:>10.4}  step={}",
+                step.map(|x| x.to_string()).unwrap_or_else(|| "-".into())
+            );
         }
     }
     Ok(())
@@ -293,7 +310,9 @@ fn logs(ctx: &Ctx, id_in: &str, follow: bool) -> Result<()> {
     let id = resolve_id(ctx, id_in)?;
     let conn = ctx.db()?;
     let artifact_dir: String =
-        conn.query_row("SELECT artifact_dir FROM runs WHERE id=?1", [&id], |r| r.get(0))?;
+        conn.query_row("SELECT artifact_dir FROM runs WHERE id=?1", [&id], |r| {
+            r.get(0)
+        })?;
     let events_path = std::path::PathBuf::from(&artifact_dir).join("events.jsonl");
     let worker_log = std::path::PathBuf::from(&artifact_dir).join("worker.log");
     print_file(&events_path, "EVT")?;
@@ -301,11 +320,14 @@ fn logs(ctx: &Ctx, id_in: &str, follow: bool) -> Result<()> {
     if !follow {
         return Ok(());
     }
-    let mut evt_pos = std::fs::metadata(&events_path).map(|m| m.len()).unwrap_or(0);
+    let mut evt_pos = std::fs::metadata(&events_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
     let mut log_pos = std::fs::metadata(&worker_log).map(|m| m.len()).unwrap_or(0);
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let status: String = conn.query_row("SELECT status FROM runs WHERE id=?1", [&id], |r| r.get(0))?;
+        let status: String =
+            conn.query_row("SELECT status FROM runs WHERE id=?1", [&id], |r| r.get(0))?;
         evt_pos = tail_new(&events_path, evt_pos, "EVT")?;
         log_pos = tail_new(&worker_log, log_pos, "LOG")?;
         if matches!(status.as_str(), "done" | "failed" | "cancelled") {

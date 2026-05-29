@@ -128,7 +128,9 @@ fn replace_symlink(link: &Path, target: &Path) -> Result<()> {
         Ok(())
     }
     #[cfg(not(unix))]
-    Err(anyhow!("symlinks unsupported on this platform; copy manually"))
+    Err(anyhow!(
+        "symlinks unsupported on this platform; copy manually"
+    ))
 }
 
 fn list(ctx: &Ctx) -> Result<()> {
@@ -140,7 +142,15 @@ fn list(ctx: &Ctx) -> Result<()> {
     )?;
     let rows: Vec<(String, String, String, String, String, String, String)> = stmt
         .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
         })?
         .collect::<std::result::Result<_, _>>()?;
     println!(
@@ -166,25 +176,40 @@ fn list(ctx: &Ctx) -> Result<()> {
 fn show(ctx: &Ctx, tag: &str) -> Result<()> {
     let conn = ctx.db()?;
     let row: (
-        String,            // run_id
-        Option<String>,    // model_type
-        Option<String>,    // adapter_path
-        Option<String>,    // merged_path
-        String,            // approval_status
-        String,            // deployment_status
-        Option<String>,    // rollback_parent
-        Option<String>,    // approved_by
-        Option<String>,    // approved_at
-        Option<String>,    // deployed_at
-        String,            // created_at
-        Option<String>,    // note
+        String,         // run_id
+        Option<String>, // model_type
+        Option<String>, // adapter_path
+        Option<String>, // merged_path
+        String,         // approval_status
+        String,         // deployment_status
+        Option<String>, // rollback_parent
+        Option<String>, // approved_by
+        Option<String>, // approved_at
+        Option<String>, // deployed_at
+        String,         // created_at
+        Option<String>, // note
     ) = conn.query_row(
         "SELECT run_id, model_type, adapter_path, merged_path,
                 approval_status, deployment_status, rollback_parent,
                 approved_by, approved_at, deployed_at, created_at, note
          FROM models WHERE tag=?1",
         [tag],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+            ))
+        },
     )?;
     let (
         run_id,
@@ -204,13 +229,23 @@ fn show(ctx: &Ctx, tag: &str) -> Result<()> {
     println!();
     println!("- **type**: {}", model_type.as_deref().unwrap_or("?"));
     println!("- **run_id**: `{run_id}`");
-    println!("- **approval**: {approval}  ({} {})", approved_by.as_deref().unwrap_or("—"), approved_at.as_deref().unwrap_or(""));
-    println!("- **deployment**: {deployment}  ({})", deployed_at.as_deref().unwrap_or("—"));
+    println!(
+        "- **approval**: {approval}  ({} {})",
+        approved_by.as_deref().unwrap_or("—"),
+        approved_at.as_deref().unwrap_or("")
+    );
+    println!(
+        "- **deployment**: {deployment}  ({})",
+        deployed_at.as_deref().unwrap_or("—")
+    );
     if let Some(p) = rb_parent.as_deref() {
         println!("- **rollback_parent**: `{p}`");
     }
     println!("- **created**: {created_at}");
-    println!("- **adapter_path**: `{}`", adapter_path.as_deref().unwrap_or("—"));
+    println!(
+        "- **adapter_path**: `{}`",
+        adapter_path.as_deref().unwrap_or("—")
+    );
     if let Some(m) = merged_path.as_deref() {
         println!("- **merged_path**: `{m}`");
     }
@@ -267,7 +302,8 @@ fn show(ctx: &Ctx, tag: &str) -> Result<()> {
                 "| `{}` | {} | {} |",
                 short(&eid),
                 acc.map(|v| format!("{v:.4}")).unwrap_or_else(|| "—".into()),
-                top1.map(|v| format!("{v:.4}")).unwrap_or_else(|| "—".into()),
+                top1.map(|v| format!("{v:.4}"))
+                    .unwrap_or_else(|| "—".into()),
             );
         }
     }
@@ -428,7 +464,9 @@ fn retire(ctx: &Ctx, tag: &str) -> Result<()> {
 }
 
 fn assert_exists(conn: &Connection, tag: &str) -> Result<()> {
-    let n: i64 = conn.query_row("SELECT COUNT(*) FROM models WHERE tag=?1", [tag], |r| r.get(0))?;
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM models WHERE tag=?1", [tag], |r| {
+        r.get(0)
+    })?;
     if n == 0 {
         return Err(anyhow!("no tag named '{tag}'"));
     }
@@ -437,7 +475,9 @@ fn assert_exists(conn: &Connection, tag: &str) -> Result<()> {
 
 fn swap_active_symlink(link: &Path, target: &Path) -> Result<()> {
     // Atomic rename trick: write to a temp symlink, then rename(2) it onto the live one.
-    let parent = link.parent().ok_or_else(|| anyhow!("active link has no parent"))?;
+    let parent = link
+        .parent()
+        .ok_or_else(|| anyhow!("active link has no parent"))?;
     std::fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(".active.tmp.{}", std::process::id()));
     if tmp.exists() || tmp.symlink_metadata().is_ok() {

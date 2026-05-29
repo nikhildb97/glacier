@@ -1,0 +1,5 @@
+chosen: replicate_animatrix (Animatrix Stylized) for use_case=talking_head
+reason: avg_reward=0.7780, count=2, drift=0.1418, effective_beta=0.1028, uncertainty=0.8971, ucb=0.8702
+fallback: fal_fast_reel (Fast Reel Gen), ucb=0.5044
+confidence: 0.4203
+policy: ucb1+drift

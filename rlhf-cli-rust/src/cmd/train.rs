@@ -169,9 +169,7 @@ fn fire(
     };
     if queue {
         let id = launcher::enqueue_with_retries(ctx, spec, lane, max_retries)?;
-        println!(
-            "queued run {id} on lane {lane}  max_retries={max_retries}"
-        );
+        println!("queued run {id} on lane {lane}  max_retries={max_retries}");
     } else {
         if max_retries > 0 {
             println!("--max-retries is only effective with --queue; ignoring for foreground run");

@@ -1,0 +1,5 @@
+chosen: fal_kling_video (Kling Video 1) for use_case=cinematic
+reason: avg_reward=0.7298, count=2, drift=0.1984, effective_beta=0.1040, uncertainty=0.9465, ucb=0.8282
+fallback: replicate_veo_lite (Veo Lite), ucb=0.6331
+confidence: 0.2356
+policy: ucb1+drift

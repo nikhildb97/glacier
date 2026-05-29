@@ -70,10 +70,7 @@ pub fn run_one_queued(ctx: &Ctx, lane: &str, python: Option<PathBuf>) -> Result<
             .ok();
         if let Some(ref id) = id {
             tx.execute("UPDATE runs SET status='running' WHERE id=?1", [id])?;
-            tx.execute(
-                "UPDATE jobs SET last_heartbeat=?1 WHERE id=?2",
-                (&now, id),
-            )?;
+            tx.execute("UPDATE jobs SET last_heartbeat=?1 WHERE id=?2", (&now, id))?;
         }
         tx.commit()?;
         id
@@ -124,7 +121,8 @@ pub fn run_one_queued(ctx: &Ctx, lane: &str, python: Option<PathBuf>) -> Result<
         }
         match child.try_wait()? {
             Some(status) => {
-                let _ = crate::events::ingest_file(&mut conn, &run_id, &events_path, &mut events_seen)?;
+                let _ =
+                    crate::events::ingest_file(&mut conn, &run_id, &events_path, &mut events_seen)?;
                 let code = status.code().unwrap_or(-1);
                 if cancel == 1 {
                     runs::set_status(&conn, &run_id, "cancelled")?;
@@ -163,9 +161,13 @@ pub fn run_one_queued(ctx: &Ctx, lane: &str, python: Option<PathBuf>) -> Result<
                 return Ok(Some(run_id));
             }
             None => {
-                let _ = crate::events::ingest_file(&mut conn, &run_id, &events_path, &mut events_seen)?;
+                let _ =
+                    crate::events::ingest_file(&mut conn, &run_id, &events_path, &mut events_seen)?;
                 let hb = chrono::Utc::now().to_rfc3339();
-                conn.execute("UPDATE jobs SET last_heartbeat=?1 WHERE id=?2", (&hb, &run_id))?;
+                conn.execute(
+                    "UPDATE jobs SET last_heartbeat=?1 WHERE id=?2",
+                    (&hb, &run_id),
+                )?;
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         }
@@ -264,14 +266,24 @@ pub fn launch(ctx: &Ctx, spec: Spec) -> Result<(String, i32)> {
     let exit_code = loop {
         match child.try_wait()? {
             Some(status) => {
-                let _ = evt::ingest_file(&mut conn, &created.id, &created.events_path, &mut events_seen)?;
+                let _ = evt::ingest_file(
+                    &mut conn,
+                    &created.id,
+                    &created.events_path,
+                    &mut events_seen,
+                )?;
                 let code = status.code().unwrap_or(-1);
                 runs::finish(&conn, &created.id, code)?;
                 println!("run {} finished — exit {}", &created.id, code);
                 break code;
             }
             None => {
-                let _ = evt::ingest_file(&mut conn, &created.id, &created.events_path, &mut events_seen)?;
+                let _ = evt::ingest_file(
+                    &mut conn,
+                    &created.id,
+                    &created.events_path,
+                    &mut events_seen,
+                )?;
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
         }

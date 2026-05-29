@@ -95,9 +95,8 @@ fn persist_hyperparams(conn: &Connection, run_id: &str, config_path: &Path) -> R
     if rows.is_empty() {
         return Ok(());
     }
-    let mut stmt = conn.prepare(
-        "INSERT OR REPLACE INTO hyperparams (run_id, key, value) VALUES (?1, ?2, ?3)",
-    )?;
+    let mut stmt = conn
+        .prepare("INSERT OR REPLACE INTO hyperparams (run_id, key, value) VALUES (?1, ?2, ?3)")?;
     for (k, v) in rows {
         stmt.execute((run_id, k, v))?;
     }
@@ -230,11 +229,10 @@ pub fn enqueue_retry(
         [parent_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let parent_kind: String = conn.query_row(
-        "SELECT kind FROM runs WHERE id=?1",
-        [parent_id],
-        |r| r.get(0),
-    )?;
+    let parent_kind: String =
+        conn.query_row("SELECT kind FROM runs WHERE id=?1", [parent_id], |r| {
+            r.get(0)
+        })?;
     let mut spec = read_enqueue_spec(conn, parent_id)?;
     // The original config snapshot lives inside the parent's artifact dir; we
     // need to snapshot it again for the new run so paths are self-contained.

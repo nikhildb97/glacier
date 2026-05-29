@@ -181,7 +181,13 @@ pub fn dispatch(ctx: &Ctx, cmd: DataCmd) -> Result<()> {
     }
 }
 
-fn label(ctx: &Ctx, candidates: &Path, out: &Path, python: Option<PathBuf>, port: u16) -> Result<()> {
+fn label(
+    ctx: &Ctx,
+    candidates: &Path,
+    out: &Path,
+    python: Option<PathBuf>,
+    port: u16,
+) -> Result<()> {
     if !candidates.exists() {
         return Err(anyhow!("candidates not found: {}", candidates.display()));
     }
@@ -222,8 +228,8 @@ struct IngestOptions<'a> {
     schema: &'a str,
     schema_version: &'a str,
     bucket: &'a str,
-    format: &'a str,        // "auto" | "jsonl" | "csv"
-    validate: &'a str,      // "lax" | "strict"
+    format: &'a str,   // "auto" | "jsonl" | "csv"
+    validate: &'a str, // "lax" | "strict"
     source: Option<&'a str>,
     notes: Option<&'a str>,
     parent_name: Option<&'a str>,
@@ -408,7 +414,10 @@ fn validate_dataset_file(path: &Path, schema: &str, mode: &str) -> Result<()> {
     let mut bad = 0usize;
     let mut total = 0usize;
     let mut first_err: Option<String> = None;
-    for (i, line) in BufReader::new(std::fs::File::open(path)?).lines().enumerate() {
+    for (i, line) in BufReader::new(std::fs::File::open(path)?)
+        .lines()
+        .enumerate()
+    {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -416,21 +425,22 @@ fn validate_dataset_file(path: &Path, schema: &str, mode: &str) -> Result<()> {
         total += 1;
         let row: serde_json::Value = serde_json::from_str(&line)
             .with_context(|| format!("row {} is not valid JSON", i + 1))?;
-        if let crate::schemas::Outcome::Invalid(reason) = crate::schemas::validate_row(schema, &row) {
+        if let crate::schemas::Outcome::Invalid(reason) = crate::schemas::validate_row(schema, &row)
+        {
             bad += 1;
             if first_err.is_none() {
                 first_err = Some(format!("row {}: {reason}", i + 1));
             }
             if strict {
-                return Err(anyhow!(
-                    "validation failed at row {}: {reason}",
-                    i + 1
-                ));
+                return Err(anyhow!("validation failed at row {}: {reason}", i + 1));
             }
         }
     }
     if bad > 0 {
-        println!("  validation: {bad}/{total} rows failed (first: {})", first_err.unwrap_or_default());
+        println!(
+            "  validation: {bad}/{total} rows failed (first: {})",
+            first_err.unwrap_or_default()
+        );
     } else {
         println!("  validation: {total} rows ok against {schema}");
     }
@@ -457,14 +467,43 @@ fn show(ctx: &Ctx, name: &str, version: Option<&str>) -> Result<()> {
             |r| r.get(0),
         )?,
     };
-    let row: (String, String, String, String, i64, String, String, Option<String>, Option<String>, Option<String>, Option<String>, String, Option<String>) =
-        conn.query_row(
-            "SELECT name, version, path, sha256, row_count, schema, registered_at,
+    let row: (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+    ) = conn.query_row(
+        "SELECT name, version, path, sha256, row_count, schema, registered_at,
                     source, notes, parent_name, parent_version, schema_version, split
              FROM datasets WHERE name=?1 AND version=?2",
-            (name, &resolved_version),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
-        )?;
+        (name, &resolved_version),
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+                r.get(12)?,
+            ))
+        },
+    )?;
     println!("name             {}", row.0);
     println!("version          {}", row.1);
     println!("schema           {}@{}", row.5, row.11);
@@ -474,10 +513,13 @@ fn show(ctx: &Ctx, name: &str, version: Option<&str>) -> Result<()> {
     println!("split            {}", row.12.as_deref().unwrap_or("-"));
     println!("source           {}", row.7.as_deref().unwrap_or("-"));
     println!("notes            {}", row.8.as_deref().unwrap_or("-"));
-    println!("parent           {}", match (row.9.as_deref(), row.10.as_deref()) {
-        (Some(n), Some(v)) => format!("{n}@{v}"),
-        _ => "-".into(),
-    });
+    println!(
+        "parent           {}",
+        match (row.9.as_deref(), row.10.as_deref()) {
+            (Some(n), Some(v)) => format!("{n}@{v}"),
+            _ => "-".into(),
+        }
+    );
     println!("path             {}", row.2);
 
     // Walk the lineage chain upward.
@@ -492,7 +534,12 @@ fn show(ctx: &Ctx, name: &str, version: Option<&str>) -> Result<()> {
             .query_row(
                 "SELECT parent_name, parent_version FROM datasets WHERE name=?1 AND version=?2",
                 (&n, &v),
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
             )
             .unwrap_or((None, None));
     }
@@ -548,7 +595,10 @@ fn list(ctx: &Ctx) -> Result<()> {
             r.get::<_, String>(5)?,
         ))
     })?;
-    println!("{:<24} {:<8} {:>8}  {:<16} {:<14} {}", "NAME", "VER", "ROWS", "SCHEMA", "SHA256", "PATH");
+    println!(
+        "{:<24} {:<8} {:>8}  {:<16} {:<14} {}",
+        "NAME", "VER", "ROWS", "SCHEMA", "SHA256", "PATH"
+    );
     for r in rows {
         let (n, v, c, s, h, p) = r?;
         println!("{n:<24} {v:<8} {c:>8}  {s:<16} {h:<14} {p}");
@@ -580,7 +630,9 @@ fn split(ctx: &Ctx, name: &str, version: &str, ratios: &str, seed: u64) -> Resul
     let mut indices: Vec<usize> = (0..lines.len()).collect();
     let mut state = seed.wrapping_mul(0x9E3779B97F4A7C15);
     for i in (1..indices.len()).rev() {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let j = (state >> 33) as usize % (i + 1);
         indices.swap(i, j);
     }
@@ -615,7 +667,11 @@ fn split(ctx: &Ctx, name: &str, version: &str, ratios: &str, seed: u64) -> Resul
     // Register each split as a sibling dataset, pointing at the file in-place.
     // We don't copy — split outputs already live under data/splits/.
     let parent_label = format!("split({name}@{version})");
-    for (split_name, split_path) in [("train", train_path), ("val", val_path), ("test", test_path)] {
+    for (split_name, split_path) in [
+        ("train", train_path),
+        ("val", val_path),
+        ("test", test_path),
+    ] {
         register_inplace(
             ctx,
             RegisterOptions {
@@ -736,7 +792,11 @@ fn import_responses(ctx: &Ctx, from: &Path, source_run: Option<&str>) -> Result<
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("c{i}"));
-            let text = c.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let text = c
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if text.is_empty() {
                 continue;
             }
@@ -759,7 +819,9 @@ fn import_responses(ctx: &Ctx, from: &Path, source_run: Option<&str>) -> Result<
             );
             match res {
                 Ok(_) => inserted += 1,
-                Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
                     skipped_dupes += 1;
                 }
                 Err(e) => return Err(e.into()),
@@ -905,9 +967,8 @@ fn status(ctx: &Ctx) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    let mut usage_stmt = conn.prepare(
-        "SELECT usage, COUNT(*) FROM labels GROUP BY usage ORDER BY usage",
-    )?;
+    let mut usage_stmt =
+        conn.prepare("SELECT usage, COUNT(*) FROM labels GROUP BY usage ORDER BY usage")?;
     let usage_rows: Vec<(String, i64)> = usage_stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
@@ -931,7 +992,12 @@ fn status(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-fn export(ctx: &Ctx, config: &Path, python: Option<PathBuf>, register_as: Option<&str>) -> Result<()> {
+fn export(
+    ctx: &Ctx,
+    config: &Path,
+    python: Option<PathBuf>,
+    register_as: Option<&str>,
+) -> Result<()> {
     let (run_id, code) = launcher::launch(
         ctx,
         launcher::Spec {
@@ -957,7 +1023,14 @@ fn export(ctx: &Ctx, config: &Path, python: Option<PathBuf>, register_as: Option
         ] {
             let p = run_dir.join(filename);
             if p.exists() && std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 0 {
-                ingest(ctx, &p, &format!("{prefix}-{suffix}"), "v1", schema, "labeled")?;
+                ingest(
+                    ctx,
+                    &p,
+                    &format!("{prefix}-{suffix}"),
+                    "v1",
+                    schema,
+                    "labeled",
+                )?;
             }
         }
     }

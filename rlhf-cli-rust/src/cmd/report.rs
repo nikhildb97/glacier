@@ -39,7 +39,12 @@ pub fn dispatch(ctx: &Ctx, cmd: ReportCmd) -> Result<()> {
             print!("{}", run_md(ctx, &id)?);
             Ok(())
         }
-        ReportCmd::Html { kind, id, last, out } => {
+        ReportCmd::Html {
+            kind,
+            id,
+            last,
+            out,
+        } => {
             let md = match kind.as_str() {
                 "leaderboard" => leaderboard_md(ctx, last)?,
                 "run" => {
@@ -74,7 +79,16 @@ fn leaderboard_md(ctx: &Ctx, last: usize) -> Result<String> {
          ORDER BY r.started_at DESC
          LIMIT ?1",
     )?;
-    let rows: Vec<(String, String, String, String, Option<String>, String, Option<f64>, Option<f64>)> = stmt
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<f64>,
+        Option<f64>,
+    )> = stmt
         .query_map([last as i64], |r| {
             Ok((
                 r.get(0)?,
@@ -90,7 +104,10 @@ fn leaderboard_md(ctx: &Ctx, last: usize) -> Result<String> {
         .collect::<std::result::Result<_, _>>()?;
     let mut out = String::new();
     writeln!(out, "# Eval leaderboard\n")?;
-    writeln!(out, "| Eval run | Status | Parent | Tag | Accuracy | Top-1 | Started |")?;
+    writeln!(
+        out,
+        "| Eval run | Status | Parent | Tag | Accuracy | Top-1 | Started |"
+    )?;
     writeln!(out, "|---|---|---|---|---:|---:|---|")?;
     for (id, _kind, status, started, parent, tag, acc, top1) in rows {
         writeln!(
@@ -98,10 +115,18 @@ fn leaderboard_md(ctx: &Ctx, last: usize) -> Result<String> {
             "| `{}` | {} | {} | {} | {} | {} | {} |",
             short_id(&id),
             status,
-            parent.as_deref().map(short_id).unwrap_or_else(|| "—".into()),
-            if tag.is_empty() { "—".into() } else { format!("`{tag}`") },
+            parent
+                .as_deref()
+                .map(short_id)
+                .unwrap_or_else(|| "—".into()),
+            if tag.is_empty() {
+                "—".into()
+            } else {
+                format!("`{tag}`")
+            },
             acc.map(|v| format!("{v:.4}")).unwrap_or_else(|| "—".into()),
-            top1.map(|v| format!("{v:.4}")).unwrap_or_else(|| "—".into()),
+            top1.map(|v| format!("{v:.4}"))
+                .unwrap_or_else(|| "—".into()),
             started,
         )?;
     }

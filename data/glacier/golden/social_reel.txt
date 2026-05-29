@@ -1,0 +1,5 @@
+chosen: fal_fast_reel (Fast Reel Gen) for use_case=social_reel
+reason: avg_reward=0.7759, count=2, drift=0.0031, effective_beta=0.1001, uncertainty=0.8971, ucb=0.8657
+fallback: runpod_wan_budget (Wan Worker Budget), ucb=0.6269
+confidence: 0.2759
+policy: ucb1+drift

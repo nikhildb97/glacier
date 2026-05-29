@@ -1,0 +1,14 @@
+//! Glacier video-routing CLI surface. Sibling to the LLM-training `cmd::` tree;
+//! shares the same crate infrastructure (`db`, `paths`, `launcher`, `events`).
+//! See `docs/RLHF_CLI_DEMO.md` and the project plan for the full 8-command flow.
+
+pub mod feedback_parser;
+pub mod generate_mock_runs;
+pub mod import_prompts;
+pub mod ingest_feedback;
+pub mod init;
+pub mod recommend;
+pub mod report;
+pub mod score_rewards;
+pub mod update_routing_stats;
+pub mod use_case_heuristic;

@@ -1,0 +1,44 @@
+# Mapping from feedback-smoke.jsonl row index (0-based) to (prompt_index, model_id).
+# Used by scripts/glacier_smoke.sh to translate the fixture's session-bound
+# `run_id` field into the current DB's mock_runs.run_id at ingest time.
+#
+# Without this mapping, the committed fixture's ulids only resolve against the
+# DB session that authored them — `--clean` would otherwise fail step 4.
+#
+# Columns: feedback_row_idx<TAB>prompt_index<TAB>model_id
+# prompt_index is the 0-based row in data/glacier/prompts-smoke.jsonl:
+#   0..2  = product_ad   (sneakers, perfume, skincare)
+#   3..4  = cinematic    (drone, film noir)
+#   5..6  = social_reel  (TikTok dance, barista)
+#   7..8  = talking_head (CEO, spokesperson)
+#   9..11 = character_animation (mascot, cyberpunk, contemplative park)
+0	0	fal_kling_video
+1	1	fal_kling_video
+2	2	fal_kling_video
+3	0	replicate_veo_lite
+4	0	runpod_wan_budget
+5	1	fal_fast_reel
+6	2	replicate_animatrix
+7	3	fal_kling_video
+8	4	fal_kling_video
+9	3	replicate_veo_lite
+10	4	replicate_animatrix
+11	4	fal_fast_reel
+12	3	runpod_wan_budget
+13	5	fal_fast_reel
+14	6	fal_fast_reel
+15	5	fal_kling_video
+16	6	replicate_veo_lite
+17	5	runpod_wan_budget
+18	7	replicate_animatrix
+19	8	replicate_animatrix
+20	7	runpod_wan_budget
+21	8	fal_fast_reel
+22	7	replicate_veo_lite
+23	9	runpod_wan_budget
+24	10	runpod_wan_budget
+25	11	fal_kling_video
+26	9	replicate_veo_lite
+27	10	replicate_animatrix
+28	11	fal_fast_reel
+29	9	fal_fast_reel

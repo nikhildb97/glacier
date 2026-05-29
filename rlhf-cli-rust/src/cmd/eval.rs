@@ -45,7 +45,16 @@ pub fn dispatch(ctx: &Ctx, cmd: EvalCmd) -> Result<()> {
             queue,
             lane,
             max_retries,
-        } => run(ctx, &config, python, parent.as_deref(), show_report, queue, &lane, max_retries),
+        } => run(
+            ctx,
+            &config,
+            python,
+            parent.as_deref(),
+            show_report,
+            queue,
+            &lane,
+            max_retries,
+        ),
         EvalCmd::Report { last } => report(ctx, last),
     }
 }
@@ -89,7 +98,10 @@ fn run(
             .join(&run_id)
             .join("eval.json");
         if report_path.exists() {
-            println!("--- eval.json ---\n{}", std::fs::read_to_string(report_path)?);
+            println!(
+                "--- eval.json ---\n{}",
+                std::fs::read_to_string(report_path)?
+            );
         }
     }
     Ok(())
@@ -125,7 +137,8 @@ fn report(ctx: &Ctx, last: usize) -> Result<()> {
         println!(
             "{id:<26} {kind:<8} {status:<10} {started:<25} {:>12} {:>12}",
             acc.map(|v| format!("{v:.4}")).unwrap_or_else(|| "-".into()),
-            top1.map(|v| format!("{v:.4}")).unwrap_or_else(|| "-".into())
+            top1.map(|v| format!("{v:.4}"))
+                .unwrap_or_else(|| "-".into())
         );
     }
     Ok(())

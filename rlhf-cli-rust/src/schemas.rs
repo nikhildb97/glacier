@@ -118,10 +118,7 @@ pub fn validate_row(schema_name: &str, row: &serde_json::Value) -> Outcome {
     }
     if let Some(arr) = &schema.array_field {
         let Some(items) = map.get(arr.field).and_then(|v| v.as_array()) else {
-            return Outcome::Invalid(format!(
-                "field '{}' is not an array",
-                arr.field
-            ));
+            return Outcome::Invalid(format!("field '{}' is not an array", arr.field));
         };
         if items.len() < arr.min_len {
             return Outcome::Invalid(format!(
@@ -133,10 +130,7 @@ pub fn validate_row(schema_name: &str, row: &serde_json::Value) -> Outcome {
         }
         for (i, item) in items.iter().enumerate() {
             let Some(obj) = item.as_object() else {
-                return Outcome::Invalid(format!(
-                    "{}[{}] is not a JSON object",
-                    arr.field, i
-                ));
+                return Outcome::Invalid(format!("{}[{}] is not a JSON object", arr.field, i));
             };
             for key in arr.element_required {
                 if !obj.contains_key(*key) {
@@ -169,20 +163,33 @@ mod tests {
         let ok = json!({"prompt": "a", "chosen": "b", "rejected": "c"});
         assert!(matches!(validate_row("pairwise", &ok), Outcome::Ok));
         let missing = json!({"prompt": "a", "chosen": "b"});
-        assert!(matches!(validate_row("pairwise", &missing), Outcome::Invalid(_)));
+        assert!(matches!(
+            validate_row("pairwise", &missing),
+            Outcome::Invalid(_)
+        ));
         let empty = json!({"prompt": "", "chosen": "b", "rejected": "c"});
-        assert!(matches!(validate_row("pairwise", &empty), Outcome::Invalid(_)));
+        assert!(matches!(
+            validate_row("pairwise", &empty),
+            Outcome::Invalid(_)
+        ));
     }
 
     #[test]
     fn unknown_schema_is_not_an_error() {
         let row = json!({"anything": 1});
-        assert!(matches!(validate_row("custom-thing", &row), Outcome::Unknown));
+        assert!(matches!(
+            validate_row("custom-thing", &row),
+            Outcome::Unknown
+        ));
     }
 
     #[test]
     fn candidates_requires_at_least_two() {
-        let row = json!({"prompt_id": "p", "prompt": "p", "candidates": [{"id": "a", "text": "x"}]});
-        assert!(matches!(validate_row("candidates", &row), Outcome::Invalid(_)));
+        let row =
+            json!({"prompt_id": "p", "prompt": "p", "candidates": [{"id": "a", "text": "x"}]});
+        assert!(matches!(
+            validate_row("candidates", &row),
+            Outcome::Invalid(_)
+        ));
     }
 }

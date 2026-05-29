@@ -1,14 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use rlhf_cli_rust::{cmd, paths};
 use std::path::PathBuf;
-
-mod cmd;
-mod db;
-mod events;
-mod launcher;
-mod paths;
-mod runs;
-mod schemas;
 
 #[derive(Parser)]
 #[command(name = "rlhf", about = "Glacier RLHF control plane", version)]

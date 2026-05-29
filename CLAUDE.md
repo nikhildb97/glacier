@@ -188,3 +188,51 @@ cd apps/web && npm run build    # full Next build (Vercel parity)
 - **Volume strategy** (in compose): `state/` → named volume `rlhf_state` so SQLite survives `compose down`; `artifacts/`, `data/`, `configs/`, `rlhf/models/` are bind-mounted from the host for `ls`-friendly inspection; `~/.cache/huggingface` → named volume `hf_cache` so HF model downloads survive container life. The SQLite "only Rust writes" contract still holds inside the container — all services share `/app/state/glacier.db`, but only `rlhf-worker` and direct CLI invocations call `runs::create`/`enqueue`/etc.
 - **GPU upgrade path** (single Dockerfile change): swap `python:3.11-slim-bookworm` for `nvidia/cuda:12.1.1-runtime-ubuntu22.04` + install Python 3.11, replace the CPU torch wheel (`--index-url …whl/cpu`) with the matching CUDA wheel (`--index-url …whl/cu121`), and add `deploy: { resources: { reservations: { devices: [{ driver: nvidia, count: all, capabilities: [gpu] }] } } }` to the worker service. No app code changes — the workers' `device_map='auto'`/MPS detection already covers it.
 - **Common Docker gotchas (Rust + Python ML)**: (1) build cargo with a `--mount=type=cache` BuildKit cache or it recompiles every layer change; (2) install torch CPU/CUDA wheels via `--index-url` *separately* from other deps or they leak through to everything else; (3) on Apple Silicon, set `--platform linux/amd64` when building images destined for cloud x86_64 GPUs; (4) bind-mounted SQLite on macOS has spotty fsync — keep it in a *named* volume (`rlhf_state`) in compose, not a bind mount; (5) Streamlit needs `--server.headless true` in containers (already set in `serve dashboard`); (6) the build context gets huge fast — keep `.dockerignore` aggressive (excludes `target/`, `.venv`, `artifacts/runs/`, `data/raw/`, etc.).
+
+## Source-file map (where to look first)
+
+You can grep, but these are the entry points that don't show up by name in the README:
+
+**`apps/router-rust/src/`** — every file owns one stage of the `/route` pipeline. `main.rs` is the Axum server + `/route` handler that wires the stages together. `features.rs` extracts use case / aspect ratio / input type / budget from the request. `reward.rs` is the static-weighted score + reward-prediction adjustments + (optional) blend with the rlhf server's `predicted_reward`. `drift.rs` computes the 1h-recent vs 1–2h-baseline drift score over `routing_feedback`. `explain.rs` renders the deterministic operator explanation string. `types.rs` is the shared request/response shapes. Bandit policy selection (UCB / ε-greedy / Thompson / static) lives in `main.rs` alongside the handler.
+
+**`apps/api-go/cmd/api/`** — single package, four files. `main.go` is routes, handlers, validation, outbox write. `router_client.go` is the HTTP client for router-rust (`/route` with timeout + fallback). `routing_feedback.go` is `POST /v1/routing/feedback`: parses `rlhf_comment` deterministically, computes the `0.60·rlhf + 0.20·latency + 0.20·cost` composite, writes `routing_feedback`, updates `routing_events.reward`. `*_test.go` are the canonical tests for the reward formula and request validation.
+
+**`apps/worker-rust/src/main.rs`** — one file: BRPOP loop on `generation_jobs`, status-event writer, mock provider with the `fail` substring trigger, reaper for stale `running` rows, outbox pump.
+
+**`rlhf-cli-rust/src/`** — `main.rs` parses subcommands and dispatches into `cmd/<verb>.rs`. One file per CLI verb: `cmd/data.rs`, `cmd/train.rs`, `cmd/eval.rs`, `cmd/serve.rs`, `cmd/run.rs`, `cmd/model.rs`, `cmd/report.rs`, `cmd/experiment.rs`, `cmd/worker.rs`, `cmd/init.rs`. Shared infrastructure: `db.rs` (SQLite + migrations), `runs.rs` (run lifecycle, enqueue, claim, reap), `launcher.rs` (subprocess launch of Python workers + events.jsonl tail), `events.rs` (parse `<artifact_dir>/events.jsonl` into rows), `schemas.rs` (dataset schema registry), `paths.rs` (artifact dir layout).
+
+**`rlhf/workers/`** — Python workers driven by the Rust CLI. One file per task: `sft.py`, `dpo.py`, `reward.py`, `eval.py`, `export.py`. `label_app.py` is the Streamlit reviewer. `dashboard.py` is the read-only Streamlit dashboard. `datasets.py` is `open_dataset(...)` / `lookup(...)` — the canonical Python read path against the dataset registry. `registry.py` is the subprocess shim that lets workers register/approve/deploy models via the Rust CLI. `common.py` is `EventEmitter` (`em.metric`, `em.failure`, `em.end(...)`) — the *only* sanctioned way for workers to write to `events.jsonl`.
+
+**`rlhf/`** — the video-routing reward head service. `server.py` is FastAPI on :8090 (`/score`, `/reload`). `model.py` is the sentence-transformer + tiny MLP. `db.py` is the routing-feedback poll the `rlhf-online` updater uses. Note the directory shares a venv with `use_cases/customer_support/` but the two pipelines have nothing else in common.
+
+**`rlhf/use_cases/customer_support/`** — orchestrated by `pipeline.py` against `config.yaml`. The per-stage docs (`GENERATION.md`, `LABELING.md`, `SFT.md`, `DPO.md`, `EVAL.md`, `SCHEMAS.md`, `PIPELINE.md`, `DEMO.md`) are the spec for that stage; read the relevant `.md` before changing the corresponding step.
+
+**`configs/`** — `defaults.yaml` plus one experiment YAML per worker kind under `configs/experiments/`: `sft-v1.yaml`, `dpo-v1.yaml`, `reward-v1.yaml`, `export-v1.yaml`, `eval-smoke.yaml` (the heuristic eval used by `make cli-smoke`), `eval-fail.yaml` (used to exercise the failure-recording path). These are what `train …`/`eval …`/`data export …` consume via `--config`.
+
+## Phase 2 frontend (`apps/web/`) — page layout
+
+Next.js App Router under `src/app/`. Each route is a single `page.tsx`:
+
+- `/` (`page.tsx`) — landing.
+- `/ask-glacier` — primary "Ask Glacier" prompt → recommendation flow. (`/ask` also exists as a separate page; treat the unprefixed names as the older/duplicate variants.)
+- `/model-intelligence` — Model Intelligence dashboard. (Sibling `/intelligence` route also exists.)
+- `/model-battle` — side-by-side battle UI. (Sibling `/battle` route also exists.)
+- `/leaderboard` — leaderboard view.
+- `/rlhf-demo` — the visible UI→feedback→next-recommendation loop demo.
+- `/api/glacier/...` — Next.js route handlers used by the client-side recommendation engine to stay self-contained on Vercel.
+
+Logic and mock data live under `src/lib/`: `mock-data.ts` (deterministic catalog of models, scores, costs), `recommendation-engine.ts` + `recommendations.ts` (both present — confirm which a feature uses before editing), `api-client.ts` (talks to the local `/api/glacier/*` routes only — there are no calls to api-go, router-rust, or any external provider). UI primitives sit in `src/components/`.
+
+**Duplicate route names** (`ask` vs `ask-glacier`, `intelligence` vs `model-intelligence`, `battle` vs `model-battle`) are real, not a typo — both trees ship today. Treat the long-form (`model-…`/`ask-glacier`) names as the demo-canonical ones per `AGENTS.md` "Required demo pages"; flag with the user before deleting either side.
+
+**Demo-first constraints (from `AGENTS.md`)**: no calls to api-go, router-rust, real providers, or paid APIs. Mock-only, deterministic, Vercel-deployable. Don't refactor `apps/web` to talk to the Phase 1 backend unless the user asks.
+
+## Project stage and emphasis
+
+- **Stage 1 (local-first prototype) is complete.** Don't propose Postgres-as-default-for-RLHF, Redis, or k8s migrations for the `rlhf-cli-rust` / SQLite control plane unless the user explicitly opens a stage transition. The "Upgrade path beyond SQLite" gotcha above is a *future* swap, not a current task.
+- **Shipped but unverified.** Several surfaces have been written end-to-end but not run end-to-end on a real workload. Before debugging a bug report, check whether the code path has *ever* been exercised — assume "shipped ≠ tested" and rerun the smoke (`make cli-smoke`, `cargo test --workspace`, `go test ./...`, `npm run lint`) on the affected surface first.
+- **The RLHF pitch story is the closed UI→backend→next-recommendation loop, not the training internals.** When working on demo/pitch surfaces (`apps/web`, `/rlhf-demo`, scripted walkthroughs), keep the narrative on the *visible* feedback loop. The training pipeline in `rlhf/use_cases/customer_support/` is real but is not what the VC story leads with.
+
+## Workflow rule for new work
+
+Before implementing a new feature or fix, do a quick gap pass: grep the relevant app(s) for the symbol/route/table, read the existing handler or worker, and only then write the diff. The codebase has multiple half-overlapping layers (Phase 1 backend, Phase 2 demo, two RLHF projects, the Rust CLI control plane) — implementing without checking what already exists is the most common way to ship a duplicate or contradict a contract in `docs/contracts/`.

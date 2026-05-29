@@ -1,0 +1,5 @@
+chosen: fal_kling_video (Kling Video 1) for use_case=product_ad
+reason: avg_reward=0.7372, count=3, drift=0.1411, effective_beta=0.1028, uncertainty=0.8054, ucb=0.8200
+fallback: replicate_animatrix (Animatrix Stylized), ucb=0.6979
+confidence: 0.1489
+policy: ucb1+drift
