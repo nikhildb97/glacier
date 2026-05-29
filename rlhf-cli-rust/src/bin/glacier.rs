@@ -24,7 +24,7 @@ enum Cmd {
     Init,
     /// Import a JSONL of prompts into the prompts table.
     ImportPrompts {
-        #[arg(long)]
+        #[arg(long = "from", visible_alias = "input")]
         from: PathBuf,
     },
     /// Generate deterministic mock runs across the 5-model catalog.
@@ -36,8 +36,20 @@ enum Cmd {
     },
     /// Ingest a JSONL of feedback rows referencing existing mock runs.
     IngestFeedback {
-        #[arg(long)]
+        #[arg(long = "from", visible_alias = "input")]
         from: PathBuf,
+    },
+    /// List the seeded video-model catalog (and per-use-case priors with --with-stats).
+    ListModels {
+        #[arg(long)]
+        with_stats: bool,
+    },
+    /// List imported prompts, newest first.
+    ListPrompts {
+        #[arg(long)]
+        use_case: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
     },
     /// Compute composite rewards from feedback + run telemetry.
     ScoreRewards,
@@ -58,6 +70,15 @@ enum Cmd {
     Report {
         #[command(subcommand)]
         sub: ReportSub,
+    },
+    /// Print a tight read-only status block for the local glacier state.
+    Status,
+    /// Validate every example-<schema>.jsonl under <dir> against its schema.
+    Validate {
+        #[arg(long, default_value = "data/glacier")]
+        dir: PathBuf,
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -138,6 +159,12 @@ fn main() -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("invalid --simulated-now: {}", e))?;
             glacier::recommend::run(&ctx, &prompt, use_case.as_deref(), sim)
         }
+        Cmd::ListModels { with_stats } => glacier::list_models::run(&ctx, with_stats),
+        Cmd::ListPrompts { use_case, limit } => {
+            glacier::list_prompts::run(&ctx, use_case.as_deref(), limit)
+        }
+        Cmd::Status => glacier::status::run(&ctx),
+        Cmd::Validate { dir, strict } => glacier::validate::run(&ctx, &dir, strict),
         Cmd::Report { sub } => match sub {
             ReportSub::Leaderboard { use_case, since } => {
                 let since = since
