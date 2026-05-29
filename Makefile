@@ -153,10 +153,18 @@ docker-run-task:
 # End-to-end loop: init → import-prompts → generate-mock-runs → ingest-feedback
 # → score-rewards → update-routing-stats → recommend × 5 → report.
 # No Postgres, no Redis, no paid APIs. See docs/GLACIER_CLI.md.
-.PHONY: glacier-smoke glacier-smoke-clean
+.PHONY: glacier-smoke glacier-smoke-clean test-python-rewards
 
 glacier-smoke:
 	@./scripts/glacier_smoke.sh
 
 glacier-smoke-clean:
 	@./scripts/glacier_smoke.sh --clean
+
+# Pure stdlib + PyYAML; runs in seconds. Prefer the project venv if present.
+test-python-rewards:
+	@if [ -x rlhf/.venv/bin/python ]; then \
+		rlhf/.venv/bin/python -m unittest discover -s workers/python -p 'test_*.py' -v; \
+	else \
+		python3 -m unittest discover -s workers/python -p 'test_*.py' -v; \
+	fi

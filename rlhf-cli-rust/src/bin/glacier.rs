@@ -74,7 +74,26 @@ enum Cmd {
         limit: u32,
     },
     /// Compute composite rewards from feedback + run telemetry.
-    ScoreRewards,
+    ///
+    /// Default mode (no flags) runs the v1 SQLite-backed path. Passing all
+    /// four input JSONL paths flips to the v2 composite worker — see
+    /// `workers/python/score_rewards.py` for the formula.
+    ScoreRewards {
+        #[arg(long)]
+        runs: Option<PathBuf>,
+        #[arg(long = "user-feedback")]
+        user_feedback: Option<PathBuf>,
+        #[arg(long = "operator-feedback")]
+        operator_feedback: Option<PathBuf>,
+        #[arg(long)]
+        models: Option<PathBuf>,
+        #[arg(long)]
+        prompts: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        method: Option<String>,
+    },
     /// Generate a deterministic hand-crafted demo dataset (prompts + models + runs).
     SeedDemoData {
         #[arg(long)]
@@ -175,7 +194,26 @@ fn main() -> Result<()> {
         Cmd::FeedbackSummary { source } => {
             glacier::feedback_cli::feedback_summary(&ctx, source.as_deref())
         }
-        Cmd::ScoreRewards => glacier::score_rewards::run(&ctx),
+        Cmd::ScoreRewards {
+            runs,
+            user_feedback,
+            operator_feedback,
+            models,
+            prompts,
+            out,
+            method,
+        } => glacier::score_rewards::run_dispatch(
+            &ctx,
+            glacier::score_rewards::V2Inputs {
+                runs,
+                user_feedback,
+                operator_feedback,
+                models,
+                prompts,
+                out,
+                method,
+            },
+        ),
         Cmd::SeedDemoData { output_dir, force } => glacier::seed_demo_data::run(
             &ctx,
             output_dir

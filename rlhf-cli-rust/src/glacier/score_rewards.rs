@@ -20,10 +20,13 @@
 //! `rlhf_comp_from`) are pub(crate) and exercised by the in-module tests.
 
 use crate::cmd::Ctx;
+use crate::glacier::schemas::reward::RewardScore;
+use crate::glacier::schemas::Validate;
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::params;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use ulid::Ulid;
 
@@ -246,6 +249,339 @@ fn yaml_scalar(s: &str) -> String {
     format!("'{}'", escaped)
 }
 
+// ---------------------------------------------------------------------------
+// v2 mode — composite_v2 scorer that drives `workers/python/score_rewards.py`.
+//
+// The v1 path above is untouched: it runs against SQLite + `mock_runs.reward`
+// and remains the target of `make glacier-smoke`. The v2 path is JSONL-only
+// (inputs and outputs), no SQLite writes — Rust just orchestrates, validates
+// the output, and prints a summary.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct V2Inputs {
+    pub runs: Option<PathBuf>,
+    pub user_feedback: Option<PathBuf>,
+    pub operator_feedback: Option<PathBuf>,
+    pub models: Option<PathBuf>,
+    pub prompts: Option<PathBuf>,
+    pub out: Option<PathBuf>,
+    pub method: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    V1,
+    V2,
+}
+
+/// Mode detection. The four input JSONLs must be all-or-nothing — passing
+/// some but not others is a user error, since the v1 path can't take them
+/// at all and the v2 path needs every one.
+pub fn detect_mode(inputs: &V2Inputs) -> Result<Mode> {
+    let flags = [
+        ("--runs", inputs.runs.is_some()),
+        ("--user-feedback", inputs.user_feedback.is_some()),
+        ("--operator-feedback", inputs.operator_feedback.is_some()),
+        ("--models", inputs.models.is_some()),
+    ];
+    let set: Vec<&str> = flags.iter().filter(|(_, v)| *v).map(|(n, _)| *n).collect();
+    let missing: Vec<&str> = flags.iter().filter(|(_, v)| !*v).map(|(n, _)| *n).collect();
+    match set.len() {
+        0 => {
+            if inputs.out.is_some() || inputs.prompts.is_some() || inputs.method.is_some() {
+                bail!(
+                    "v2 score-rewards requires all four of --runs, --user-feedback, \
+                     --operator-feedback, --models when --out / --prompts / --method is set"
+                );
+            }
+            Ok(Mode::V1)
+        }
+        4 => Ok(Mode::V2),
+        _ => bail!(
+            "v2 score-rewards needs all four input flags or none; \
+             provided: [{}]; missing: [{}]",
+            set.join(", "),
+            missing.join(", "),
+        ),
+    }
+}
+
+/// Dispatch from `bin/glacier.rs` — switches between v1 (SQLite) and v2
+/// (JSONL) based on which flags are present.
+pub fn run_dispatch(ctx: &Ctx, inputs: V2Inputs) -> Result<()> {
+    match detect_mode(&inputs)? {
+        Mode::V1 => run(ctx),
+        Mode::V2 => run_v2(ctx, inputs),
+    }
+}
+
+fn resolve_python(ctx: &Ctx) -> PathBuf {
+    let venv = ctx.root.join("rlhf/.venv/bin/python");
+    if venv.exists() {
+        venv
+    } else {
+        PathBuf::from("python3")
+    }
+}
+
+fn ensure_non_empty_file(label: &str, path: &Path) -> Result<()> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("{}: missing input file {}", label, path.display()))?;
+    if meta.len() == 0 {
+        bail!("{}: input file {} is empty", label, path.display());
+    }
+    Ok(())
+}
+
+fn count_lines(path: &Path) -> Result<usize> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("counting lines in {}", path.display()))?;
+    let mut n = 0;
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        if !line.trim().is_empty() {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+fn run_v2(ctx: &Ctx, inputs: V2Inputs) -> Result<()> {
+    let runs_path = inputs.runs.as_ref().expect("guarded by detect_mode");
+    let user_path = inputs.user_feedback.as_ref().expect("guarded");
+    let op_path = inputs.operator_feedback.as_ref().expect("guarded");
+    let models_path = inputs.models.as_ref().expect("guarded");
+
+    ensure_non_empty_file("--runs", runs_path)?;
+    ensure_non_empty_file("--user-feedback", user_path)?;
+    ensure_non_empty_file("--operator-feedback", op_path)?;
+    ensure_non_empty_file("--models", models_path)?;
+    if let Some(p) = &inputs.prompts {
+        ensure_non_empty_file("--prompts", p)?;
+    }
+
+    let batch_id = Ulid::new().to_string();
+    let out_path = match &inputs.out {
+        Some(p) => p.clone(),
+        None => ctx
+            .root
+            .join("artifacts/glacier/rewards")
+            .join(format!("scores-{batch_id}.jsonl")),
+    };
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+
+    let method = inputs
+        .method
+        .clone()
+        .unwrap_or_else(|| "composite_v2".to_string());
+
+    let py = resolve_python(ctx);
+    println!(
+        "glacier score-rewards (v2): batch={} python={} out={}",
+        batch_id,
+        py.display(),
+        out_path.display()
+    );
+
+    let script = ctx.root.join("workers/python/score_rewards.py");
+    if !script.exists() {
+        bail!("worker not found: {}", script.display());
+    }
+    let mut cmd = Command::new(&py);
+    cmd.arg(&script)
+        .arg("--runs")
+        .arg(runs_path)
+        .arg("--user-feedback")
+        .arg(user_path)
+        .arg("--operator-feedback")
+        .arg(op_path)
+        .arg("--models")
+        .arg(models_path)
+        .arg("--out")
+        .arg(&out_path)
+        .arg("--run-id")
+        .arg(&batch_id)
+        .arg("--method")
+        .arg(&method)
+        .current_dir(&ctx.root)
+        .env("PYTHONPATH", ctx.root.to_string_lossy().to_string());
+    if let Some(p) = &inputs.prompts {
+        cmd.arg("--prompts").arg(p);
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("spawning {} {}", py.display(), script.display()))?;
+    if !status.success() {
+        bail!(
+            "v2 worker exited with code {} (out: {})",
+            status.code().unwrap_or(-1),
+            out_path.display()
+        );
+    }
+
+    // Parse + validate the output, then render the Rust-side summary block.
+    let file = std::fs::File::open(&out_path)
+        .with_context(|| format!("opening {}", out_path.display()))?;
+    let mut rows: Vec<RewardScore> = Vec::new();
+    for (idx, line_res) in BufReader::new(file).lines().enumerate() {
+        let line =
+            line_res.with_context(|| format!("reading {} line {}", out_path.display(), idx + 1))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: RewardScore = serde_json::from_str(trimmed).map_err(|e| {
+            anyhow!(
+                "{} line {}: invalid RewardScore JSON: {}",
+                out_path.display(),
+                idx + 1,
+                e
+            )
+        })?;
+        if let Err(errs) = row.validate() {
+            bail!(
+                "{} line {} failed schema validation: {}",
+                out_path.display(),
+                idx + 1,
+                errs.join("; ")
+            );
+        }
+        rows.push(row);
+    }
+
+    let input_counts = (
+        count_lines(runs_path)?,
+        count_lines(user_path)?,
+        count_lines(op_path)?,
+        count_lines(models_path)?,
+    );
+    let summary = render_v2_summary(&rows, input_counts, &out_path);
+    print!("{summary}");
+    Ok(())
+}
+
+/// Render the Rust-side summary block. Pure function over `rows` + a few
+/// counters so tests can golden-string against it.
+pub fn render_v2_summary(
+    rows: &[RewardScore],
+    input_counts: (usize, usize, usize, usize),
+    out_path: &Path,
+) -> String {
+    let n = rows.len();
+    let (mut sum, mut lo, mut hi) = (0.0f64, f64::INFINITY, f64::NEG_INFINITY);
+    for r in rows {
+        sum += r.reward;
+        if r.reward < lo {
+            lo = r.reward;
+        }
+        if r.reward > hi {
+            hi = r.reward;
+        }
+    }
+    let avg = if n > 0 { sum / n as f64 } else { 0.0 };
+
+    // Per-model aggregates, BTreeMap so the ordering is deterministic when
+    // multiple models tie on avg reward (and so the golden test is stable).
+    let mut by_model: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    for r in rows {
+        let key = r
+            .model_id
+            .as_ref()
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default();
+        let entry = by_model.entry(key).or_insert((0.0, 0));
+        entry.0 += r.reward;
+        entry.1 += 1;
+    }
+    let mut leaderboard: Vec<(String, f64, usize)> = by_model
+        .into_iter()
+        .map(|(k, (s, c))| (k, if c > 0 { s / c as f64 } else { 0.0 }, c))
+        .collect();
+    leaderboard.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    // Bucket explanations by the dominant signal source. Heuristic:
+    //  - "operator-driven" if every per-axis source string starts with "operator".
+    //  - "user+operator hybrid" if at least one operator(...) and one rating/
+    //    rlhf_score/thumbs source appears.
+    //  - "feedback-poor" otherwise (fallbacks dominate).
+    let mut operator_only = 0usize;
+    let mut hybrid = 0usize;
+    let mut feedback_poor = 0usize;
+    for r in rows {
+        let e = r.explanation.as_deref().unwrap_or("");
+        let axes: Vec<&str> = e.split(';').map(|s| s.trim()).collect();
+        let has_operator = axes.iter().any(|a| a.contains("operator("));
+        let has_user_sig = axes
+            .iter()
+            .any(|a| a.contains("rating(") || a.contains("thumbs(") || a.contains("rlhf_score("));
+        let all_operator = axes
+            .iter()
+            .filter(|a| !a.is_empty())
+            .all(|a| a.contains("operator("));
+        if all_operator && !axes.is_empty() {
+            operator_only += 1;
+        } else if has_operator && has_user_sig {
+            hybrid += 1;
+        } else {
+            feedback_poor += 1;
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str("glacier score-rewards (v2)\n");
+    out.push_str(&format!(
+        "  inputs:    runs={}, user_fb={}, operator_fb={}, models={}\n",
+        input_counts.0, input_counts.1, input_counts.2, input_counts.3,
+    ));
+    out.push_str(&format!(
+        "  scored:    {} rows  ->  {}\n",
+        n,
+        out_path.display()
+    ));
+    out.push_str(&format!(
+        "  avg reward {:.4} (range {:.2}..{:.2})\n",
+        avg,
+        if lo.is_finite() { lo } else { 0.0 },
+        if hi.is_finite() { hi } else { 0.0 },
+    ));
+    out.push_str("  top models by avg reward:\n");
+    for (i, (m, a, c)) in leaderboard.iter().take(5).enumerate() {
+        out.push_str(&format!(
+            "    {}. {:<24} {:.2}  ({} rows)\n",
+            i + 1,
+            m,
+            a,
+            c
+        ));
+    }
+    out.push_str("  explanation traces (rolled up):\n");
+    out.push_str(&format!(
+        "    operator-driven (full operator scores):  {operator_only}\n"
+    ));
+    out.push_str(&format!(
+        "    user+operator hybrid:                    {hybrid}\n"
+    ));
+    out.push_str(&format!(
+        "    feedback-poor (fallbacks dominate):      {feedback_poor}\n"
+    ));
+    out
+}
+
+/// Re-expose the v2 8-axis formula in pure Rust for the Python<->Rust
+/// equivalence test. Mirrors `workers/python/score_rewards.py::total_reward`.
+#[allow(dead_code)]
+pub(crate) fn v2_total(scores: [f64; 8]) -> f64 {
+    crate::glacier::schemas::reward::v2_total(scores)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,5 +705,141 @@ mod tests {
     fn composite_is_clamped() {
         assert!(compose_reward(2.0, 2.0, 2.0) <= 1.0);
         assert!(compose_reward(-1.0, -1.0, -1.0) >= 0.0);
+    }
+
+    // ---- v2 dispatch tests -----------------------------------------------
+
+    fn v2_inputs_all() -> V2Inputs {
+        V2Inputs {
+            runs: Some(PathBuf::from("runs.jsonl")),
+            user_feedback: Some(PathBuf::from("user.jsonl")),
+            operator_feedback: Some(PathBuf::from("op.jsonl")),
+            models: Some(PathBuf::from("models.jsonl")),
+            prompts: None,
+            out: None,
+            method: None,
+        }
+    }
+
+    #[test]
+    fn v2_mode_detection_all_four_flags() {
+        let m = detect_mode(&v2_inputs_all()).expect("v2 mode");
+        assert_eq!(m, Mode::V2);
+    }
+
+    #[test]
+    fn v2_mode_detection_none() {
+        let m = detect_mode(&V2Inputs::default()).expect("v1 mode");
+        assert_eq!(m, Mode::V1);
+    }
+
+    #[test]
+    fn v2_mode_detection_mixed_errors() {
+        let mut i = v2_inputs_all();
+        i.models = None;
+        let err = detect_mode(&i).expect_err("mixed flags must error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("--models"),
+            "error must name --models, got {msg}"
+        );
+    }
+
+    fn make_row(model_id: &str, reward: f64, explanation: &str) -> RewardScore {
+        use crate::glacier::schemas::reward::{
+            METHOD_COMPOSITE_V2, V2_W_COST, V2_W_LATENCY, V2_W_USER_SAT,
+        };
+        use crate::glacier::schemas::{FeedbackId, ModelId, PromptId, RewardId, RunId};
+        RewardScore {
+            schema_version: "v1".to_string(),
+            reward_id: RewardId::new("01HZX2Y3K4M5N6P7Q8R9S0T1RZ"),
+            run_id: RunId::new("01HZX2Y3K4M5N6P7Q8R9S0T1V0"),
+            feedback_id: Some(FeedbackId::new("01HZX2Y3K4M5N6P7Q8R9S0T1FZ")),
+            reward,
+            rlhf_component: reward,
+            latency_component: reward,
+            cost_component: reward,
+            rlhf_weight: V2_W_USER_SAT,
+            latency_weight: V2_W_LATENCY,
+            cost_weight: V2_W_COST,
+            use_case: None,
+            method: METHOD_COMPOSITE_V2.to_string(),
+            computed_at: "2026-05-29T00:00:00.000Z".to_string(),
+            prompt_id: Some(PromptId::new("p1")),
+            model_id: Some(ModelId::new(model_id)),
+            total_reward: Some(reward),
+            user_satisfaction_score: Some(reward),
+            prompt_adherence_score: Some(reward),
+            visual_quality_score: Some(reward),
+            motion_quality_score: Some(reward),
+            cost_efficiency_score: Some(reward),
+            latency_score: Some(reward),
+            reliability_score: Some(reward),
+            safety_score: Some(reward),
+            explanation: Some(explanation.to_string()),
+        }
+    }
+
+    #[test]
+    fn v2_summary_aggregates_correctly() {
+        let rows = vec![
+            // Two fully-operator-driven rows on `alpha`.
+            make_row(
+                "alpha",
+                0.80,
+                "user_satisfaction=operator(0.80); prompt_adherence=operator(0.80); \
+                 visual_quality=operator(0.80); motion_quality=operator(0.80); \
+                 cost_efficiency=operator(0.80); latency=operator(0.80); \
+                 reliability=operator(0.80); safety=operator(0.80)",
+            ),
+            make_row(
+                "alpha",
+                0.60,
+                "user_satisfaction=operator(0.60); prompt_adherence=operator(0.60); \
+                 visual_quality=operator(0.60); motion_quality=operator(0.60); \
+                 cost_efficiency=operator(0.60); latency=operator(0.60); \
+                 reliability=operator(0.60); safety=operator(0.60)",
+            ),
+            // One feedback-poor row on `beta`.
+            make_row(
+                "beta",
+                0.40,
+                "user_satisfaction=baseline(0.50); prompt_adherence=run.outcome=success(0.70); \
+                 visual_quality=run.quality/10; motion_quality=baseline(0.70); \
+                 cost_efficiency=min-max(3 prompt runs); latency=baseline(0.70); \
+                 reliability=model.base(0.90); safety=baseline(0.95)",
+            ),
+        ];
+        let out_path = PathBuf::from("/tmp/test-summary.jsonl");
+        let s = render_v2_summary(&rows, (3, 2, 2, 2), &out_path);
+        let expected = "glacier score-rewards (v2)\n  \
+                        inputs:    runs=3, user_fb=2, operator_fb=2, models=2\n  \
+                        scored:    3 rows  ->  /tmp/test-summary.jsonl\n  \
+                        avg reward 0.6000 (range 0.40..0.80)\n  \
+                        top models by avg reward:\n    \
+                        1. alpha                    0.70  (2 rows)\n    \
+                        2. beta                     0.40  (1 rows)\n  \
+                        explanation traces (rolled up):\n    \
+                        operator-driven (full operator scores):  2\n    \
+                        user+operator hybrid:                    0\n    \
+                        feedback-poor (fallbacks dominate):      1\n";
+        assert_eq!(
+            s, expected,
+            "summary block drifted from golden:\n--- got ---\n{s}\n--- expected ---\n{expected}\n"
+        );
+    }
+
+    #[test]
+    fn v2_total_matches_python_formula_on_fixed_input() {
+        // All axes 0.5 -> total 0.5; mirrors Python's
+        // `total_reward(dict.fromkeys(..., 0.5))`.
+        assert!((v2_total([0.5; 8]) - 0.5).abs() < 1e-12);
+        // Asymmetric input: hand-computed against the v2 weight vector.
+        // 0.9*0.25 + 0.8*0.20 + 0.7*0.15 + 0.6*0.10 + 0.5*0.10 + 0.4*0.10
+        //   + 0.3*0.05 + 0.2*0.05
+        //   = 0.225 + 0.16 + 0.105 + 0.06 + 0.05 + 0.04 + 0.015 + 0.01
+        //   = 0.665
+        let t = v2_total([0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2]);
+        assert!((t - 0.665).abs() < 1e-12, "got {t}");
     }
 }
