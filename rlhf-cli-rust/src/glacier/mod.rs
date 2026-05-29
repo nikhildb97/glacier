@@ -8,6 +8,7 @@ pub mod generate_mock_runs;
 pub mod import_prompts;
 pub mod ingest_feedback;
 pub mod init;
+pub mod intent_heuristic;
 pub mod list_models;
 pub mod list_prompts;
 pub mod recommend;

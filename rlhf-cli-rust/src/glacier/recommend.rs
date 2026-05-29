@@ -36,11 +36,18 @@
 //! No wall-clock reads outside of `created_at`-when-no-`--simulated-now`.
 
 use crate::cmd::Ctx;
+use crate::glacier::intent_heuristic::classify_intent;
+use crate::glacier::schemas::recommendation::{CandidateRank, RecommendationResult};
+use crate::glacier::schemas::routing::RoutingStats;
+use crate::glacier::schemas::{RecommendationId, Validate};
 use crate::glacier::use_case_heuristic::infer_use_case;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::params;
+use std::collections::HashMap;
 use std::env;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use ulid::Ulid;
 
 // ── Env knobs ─────────────────────────────────────────────────────────────────
@@ -401,6 +408,649 @@ pub(crate) fn render_explanation(
     lines.join("\n")
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// v2 mode — cost-aware deterministic ranker that consumes the v2 aggregator's
+// JSONL output. Distinct from the v1 UCB+drift path above. v2 is triggered
+// from `bin/glacier.rs::Cmd::Recommend` when `--stats <path>` is present.
+//
+// The v1 SQLite path is untouched: the recommender's behaviour for prompts
+// that don't pass `--stats` is the same as before.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Inputs for the v2 recommend path.
+#[derive(Debug, Clone)]
+pub struct V2Inputs {
+    pub prompt: String,
+    pub cost_mode: String,
+    pub stats: PathBuf,
+    pub out: Option<PathBuf>,
+    pub use_case_override: Option<String>,
+}
+
+const COST_MODE_CHEAPEST: &str = "cheapest";
+const COST_MODE_BALANCED: &str = "balanced";
+const COST_MODE_PREMIUM: &str = "premium";
+
+/// Top-level v2 dispatch — wired from `bin/glacier.rs`.
+pub fn run_v2(ctx: &Ctx, inputs: V2Inputs) -> Result<()> {
+    let prompt = inputs.prompt.trim().to_string();
+    if prompt.is_empty() {
+        bail!("--prompt must not be empty in v2 mode");
+    }
+    let cost_mode = inputs.cost_mode.clone();
+    if !matches!(
+        cost_mode.as_str(),
+        COST_MODE_CHEAPEST | COST_MODE_BALANCED | COST_MODE_PREMIUM
+    ) {
+        bail!("invalid --cost-mode {cost_mode:?}; expected cheapest|balanced|premium",);
+    }
+
+    // 1. Load stats JSONL into memory.
+    let stats = load_stats_jsonl(&inputs.stats)?;
+    if stats.is_empty() {
+        bail!("--stats file is empty: {}", inputs.stats.display());
+    }
+
+    // 2. Classify use_case + intent.
+    let raw_use_case = match inputs.use_case_override.as_deref() {
+        Some(s) if !s.trim().is_empty() => s.to_string(),
+        _ => infer_use_case(&prompt),
+    };
+    // v1 -> v2 alias bridge: when the heuristic returns a legacy v1 bucket
+    // that isn't represented in the supplied stats, fall back to the closest
+    // v2 equivalent so the candidate pool is realistic. We only remap when
+    // the original bucket is empty — otherwise the spec-mandated back-compat
+    // (v1 buckets keep their semantics) holds.
+    let use_case = remap_v1_to_v2_if_empty(&raw_use_case, &stats);
+    let intent = classify_intent(&prompt, &use_case);
+
+    // 3. Candidate selection with cascading fallback.
+    let (candidates, fallback_note) = select_candidates(&stats, &use_case, &intent);
+    if candidates.is_empty() {
+        bail!("no routing-stats rows available; aggregator output may be empty");
+    }
+
+    tracing::info!(
+        "recommend (v2): use_case={} intent={} cost_mode={} candidates={}",
+        use_case,
+        intent,
+        cost_mode,
+        candidates.len()
+    );
+
+    // 4. Score + rank.
+    let ranked = score_and_rank(&candidates, &cost_mode);
+    let top = ranked
+        .first()
+        .expect("rank slate non-empty when candidates non-empty");
+    let runner_up = ranked.get(1).cloned();
+    let confidence = confidence_v2(top.score, runner_up.as_ref().map(|r| r.score));
+
+    // 5. Expected cost / latency from top.
+    let chosen_stats = &candidates[top.idx];
+    let expected_cost = chosen_stats.avg_cost.unwrap_or(chosen_stats.base_cost);
+    let expected_latency_ms = chosen_stats
+        .avg_latency_ms
+        .unwrap_or(chosen_stats.base_latency_ms);
+
+    // 6. Reason + tradeoffs.
+    let reason = render_reason(chosen_stats, &use_case, &intent, &cost_mode, ranked.len());
+    let tradeoffs = render_tradeoffs(
+        &ranked,
+        &candidates,
+        &cost_mode,
+        runner_up.as_ref().map(|r| r.idx),
+    );
+
+    // 7. Build candidates_ranked (top-up-to-5).
+    let candidates_ranked = ranked
+        .iter()
+        .take(5)
+        .map(|r| {
+            let s = &candidates[r.idx];
+            CandidateRank {
+                rank: r.rank,
+                model_id: s.model_id.clone(),
+                score: round4(r.score),
+                avg_cost: s.avg_cost.map(round4),
+                avg_latency_ms: s.avg_latency_ms.map(round4),
+                avg_reward: s.avg_reward.map(round4),
+                sample_count: s.sample_count.or(Some(s.count)),
+                note: r.note.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    // 8. Build recommendation result. recommended_model_id == chosen_model_id
+    //    so the schema cross-field rule passes.
+    let chosen_model_id = chosen_stats.model_id.clone();
+    let fallback_model_id = runner_up
+        .as_ref()
+        .map(|r| candidates[r.idx].model_id.clone());
+    // Derive id + created_at from inputs so the JSON output is byte-stable
+    // across re-runs with the same (prompt, stats, cost_mode). Override the
+    // wall-clock with `$GLACIER_COMPUTED_AT` if you want a known value.
+    let recommendation_id = RecommendationId::new(derive_recommendation_id(
+        &prompt,
+        &cost_mode,
+        inputs.stats.to_string_lossy().as_ref(),
+    ));
+    let created_at = std::env::var("GLACIER_COMPUTED_AT")
+        .ok()
+        .unwrap_or_else(|| derive_created_at(&recommendation_id.0));
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(n) = fallback_note {
+        notes.push(n);
+    }
+
+    let explanation = format!(
+        "v2 rank: chosen {} (score {:.4}) over {} candidates in use_case={} intent={} mode={}",
+        chosen_model_id,
+        top.score,
+        candidates.len(),
+        use_case,
+        intent,
+        cost_mode,
+    );
+
+    let rec = RecommendationResult {
+        schema_version: crate::glacier::schemas::CURRENT_SCHEMA_VERSION.to_string(),
+        recommendation_id: recommendation_id.clone(),
+        prompt: prompt.clone(),
+        use_case: use_case.clone(),
+        chosen_model_id: chosen_model_id.clone(),
+        fallback_model_id: fallback_model_id.clone(),
+        confidence,
+        explanation: explanation.clone(),
+        policy: "v2_rank_cost_mode".to_string(),
+        effective_beta: None,
+        effective_epsilon: None,
+        candidates_considered: candidates.len() as u32,
+        notes,
+        created_at,
+        intent: Some(intent.clone()),
+        cost_mode: Some(cost_mode.clone()),
+        recommended_model_id: Some(chosen_model_id.clone()),
+        confidence_score: Some(confidence),
+        expected_cost: Some(round4(expected_cost)),
+        expected_latency_ms: Some(round4(expected_latency_ms)),
+        reason: Some(reason),
+        tradeoffs,
+        candidates_ranked,
+    };
+    if let Err(errs) = rec.validate() {
+        bail!("v2 recommendation validation failed: {}", errs.join("; "));
+    }
+
+    tracing::info!(
+        "recommend (v2): chosen={} confidence={:.4}",
+        chosen_model_id,
+        confidence
+    );
+
+    // 9. Persist into SQLite recommendations (v1-shape columns only).
+    if let Ok(conn) = ctx.db() {
+        let _ = conn.execute(
+            "INSERT INTO recommendations (
+                rec_id, prompt, use_case, chosen_model_id, fallback_model_id,
+                confidence, explanation, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.recommendation_id.as_str(),
+                rec.prompt,
+                rec.use_case,
+                rec.chosen_model_id.as_str(),
+                rec.fallback_model_id
+                    .as_ref()
+                    .map(|m| m.as_str().to_string()),
+                rec.confidence,
+                rec.explanation,
+                rec.created_at,
+            ],
+        );
+    }
+
+    // 10. Emit JSONL.
+    let line = serde_json::to_string(&rec)?;
+    match inputs.out {
+        Some(p) => {
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            let mut f =
+                std::fs::File::create(&p).with_context(|| format!("creating {}", p.display()))?;
+            f.write_all(line.as_bytes())?;
+            f.write_all(b"\n")?;
+        }
+        None => {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+/// Load `RoutingStats` from a JSONL file. Empty lines skipped.
+fn load_stats_jsonl(path: &Path) -> Result<Vec<RoutingStats>> {
+    let f =
+        std::fs::File::open(path).with_context(|| format!("opening --stats {}", path.display()))?;
+    let mut rows: Vec<RoutingStats> = Vec::new();
+    for (idx, line) in BufReader::new(f).lines().enumerate() {
+        let line = line.with_context(|| format!("reading line {}", idx + 1))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: RoutingStats = serde_json::from_str(trimmed).map_err(|e| {
+            anyhow!(
+                "{} line {}: invalid RoutingStats JSON: {e}",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// v1 -> v2 alias bridge. Only remaps when the original `raw` bucket has
+/// zero rows in `stats`. Mapping table:
+///   product_ad          -> product_ad (no-op; seed taxonomy keeps the name)
+///   cinematic           -> cinematic_scene
+///   social_reel         -> social_media_ad
+///   talking_head        -> creator_short
+///   character_animation -> creator_short
+///   general             -> creator_short
+pub(crate) fn remap_v1_to_v2_if_empty(raw: &str, stats: &[RoutingStats]) -> String {
+    if stats.iter().any(|r| r.use_case == raw) {
+        return raw.to_string();
+    }
+    let mapped = match raw {
+        "cinematic" => "cinematic_scene",
+        "social_reel" => "social_media_ad",
+        "talking_head" => "creator_short",
+        "character_animation" => "creator_short",
+        "general" => "creator_short",
+        other => other,
+    };
+    mapped.to_string()
+}
+
+/// Cascading candidate selection. Returns the chosen slate plus an optional
+/// fallback note (`no_history_for_use_case` etc.).
+pub(crate) fn select_candidates(
+    stats: &[RoutingStats],
+    use_case: &str,
+    intent: &str,
+) -> (Vec<RoutingStats>, Option<String>) {
+    // 1. exact (use_case, intent)
+    let exact: Vec<RoutingStats> = stats
+        .iter()
+        .filter(|r| r.use_case == use_case && r.intent.as_deref() == Some(intent))
+        .cloned()
+        .collect();
+    if !exact.is_empty() {
+        return (dedup_by_model(&exact), None);
+    }
+    // 2. (use_case, *)
+    let uc_only: Vec<RoutingStats> = stats
+        .iter()
+        .filter(|r| r.use_case == use_case)
+        .cloned()
+        .collect();
+    if !uc_only.is_empty() {
+        return (
+            dedup_by_model(&uc_only),
+            Some("no_history_for_intent".to_string()),
+        );
+    }
+    // 3. all rows
+    let all: Vec<RoutingStats> = stats.iter().cloned().collect();
+    (
+        dedup_by_model(&all),
+        Some("no_history_for_use_case".to_string()),
+    )
+}
+
+/// Collapse multiple rows for the same `model_id` (different intents /
+/// quality_tiers etc.) into one row whose numeric fields are sample-weighted
+/// means. Keeps the ranker working on at-most-one-row-per-model slates so a
+/// model can't dominate via duplicate buckets.
+fn dedup_by_model(rows: &[RoutingStats]) -> Vec<RoutingStats> {
+    let mut by_model: HashMap<String, Vec<&RoutingStats>> = HashMap::new();
+    for r in rows {
+        by_model
+            .entry(r.model_id.as_str().to_string())
+            .or_default()
+            .push(r);
+    }
+    let mut out: Vec<RoutingStats> = Vec::with_capacity(by_model.len());
+    let mut keys: Vec<String> = by_model.keys().cloned().collect();
+    keys.sort();
+    for k in keys {
+        let group = &by_model[&k];
+        if group.len() == 1 {
+            out.push(group[0].clone());
+            continue;
+        }
+        // Weighted by sample_count (fall back to count).
+        let mut total_w = 0u32;
+        let mut sum_reward = 0.0;
+        let mut sum_cost = 0.0;
+        let mut sum_lat = 0.0;
+        let mut n_reward = 0u32;
+        let mut n_cost = 0u32;
+        let mut n_lat = 0u32;
+        for r in group {
+            let w = r.sample_count.unwrap_or(r.count).max(1);
+            total_w += w;
+            if let Some(ar) = r.avg_reward {
+                sum_reward += ar * w as f64;
+                n_reward += w;
+            }
+            if let Some(c) = r.avg_cost {
+                sum_cost += c * w as f64;
+                n_cost += w;
+            }
+            if let Some(l) = r.avg_latency_ms {
+                sum_lat += l * w as f64;
+                n_lat += w;
+            }
+        }
+        let _ = total_w;
+        let mut base = group[0].clone();
+        base.avg_reward = if n_reward > 0 {
+            Some(sum_reward / n_reward as f64)
+        } else {
+            None
+        };
+        base.avg_cost = if n_cost > 0 {
+            Some(sum_cost / n_cost as f64)
+        } else {
+            None
+        };
+        base.avg_latency_ms = if n_lat > 0 {
+            Some(sum_lat / n_lat as f64)
+        } else {
+            None
+        };
+        base.sample_count = Some(
+            group
+                .iter()
+                .map(|r| r.sample_count.unwrap_or(r.count))
+                .sum(),
+        );
+        base.count = group.iter().map(|r| r.count).sum();
+        out.push(base);
+    }
+    // Deterministic order by model_id ascending — every downstream sort
+    // tie-breaks the same way regardless of input order.
+    out.sort_by(|a, b| a.model_id.as_str().cmp(b.model_id.as_str()));
+    out
+}
+
+/// Per-candidate ranking result, indexed back into the slate by `idx`.
+#[derive(Debug, Clone)]
+pub(crate) struct RankedV2 {
+    pub idx: usize,
+    pub rank: u32,
+    pub score: f64,
+    pub note: Option<String>,
+}
+
+fn quality_tier_weight(tier: Option<&str>) -> f64 {
+    match tier.unwrap_or("medium") {
+        "premium" => 1.0,
+        "high" => 0.8,
+        "medium" => 0.5,
+        "low" => 0.2,
+        _ => 0.5,
+    }
+}
+
+fn median(mut vs: Vec<f64>) -> f64 {
+    if vs.is_empty() {
+        return 0.0;
+    }
+    vs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = vs.len();
+    if n % 2 == 1 {
+        vs[n / 2]
+    } else {
+        (vs[n / 2 - 1] + vs[n / 2]) / 2.0
+    }
+}
+
+/// Pure rank function. Tie-break is `model_id` ascending so the result is
+/// byte-stable across runs.
+pub(crate) fn score_and_rank(slate: &[RoutingStats], cost_mode: &str) -> Vec<RankedV2> {
+    // Min/max + median over present cost/latency for normalization.
+    let costs: Vec<f64> = slate.iter().filter_map(|r| r.avg_cost).collect();
+    let lats: Vec<f64> = slate.iter().filter_map(|r| r.avg_latency_ms).collect();
+    let cost_lo = costs.iter().cloned().fold(f64::INFINITY, f64::min);
+    let cost_hi = costs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let lat_lo = lats.iter().cloned().fold(f64::INFINITY, f64::min);
+    let lat_hi = lats.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let cost_median = median(costs.clone());
+    let lat_median = median(lats.clone());
+
+    let cost_span = (cost_hi - cost_lo).max(1e-9);
+    let lat_span = (lat_hi - lat_lo).max(1e-9);
+
+    let mut out: Vec<RankedV2> = slate
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let reward = r.avg_reward.unwrap_or(0.5);
+            let cost = r.avg_cost.unwrap_or(cost_median);
+            let lat = r.avg_latency_ms.unwrap_or(lat_median);
+            let cost_norm = if cost_hi > cost_lo {
+                ((cost - cost_lo) / cost_span).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let lat_norm = if lat_hi > lat_lo {
+                ((lat - lat_lo) / lat_span).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let (score, note) = match cost_mode {
+                COST_MODE_CHEAPEST => {
+                    let s = 0.30 * reward + 0.70 * (1.0 - cost_norm);
+                    let note = if cost <= cost_lo + 1e-9 {
+                        Some("matches cost-mode budget".to_string())
+                    } else {
+                        None
+                    };
+                    (s, note)
+                }
+                COST_MODE_PREMIUM => {
+                    let qtw = quality_tier_weight(r.quality_tier.as_deref());
+                    let vis = r.visual_quality_avg.unwrap_or(0.7);
+                    let s = 0.50 * reward + 0.30 * qtw + 0.20 * vis;
+                    let note = match r.quality_tier.as_deref() {
+                        Some("premium") => Some("premium quality tier".to_string()),
+                        Some("high") => Some("high quality tier".to_string()),
+                        _ => None,
+                    };
+                    (s, note)
+                }
+                _ => {
+                    // balanced
+                    let s = 0.55 * reward + 0.25 * (1.0 - cost_norm) + 0.20 * (1.0 - lat_norm);
+                    (s, None)
+                }
+            };
+            RankedV2 {
+                idx,
+                rank: 0,
+                score,
+                note,
+            }
+        })
+        .collect();
+
+    // Stable sort: higher score first; tie-break by model_id ascending.
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                slate[a.idx]
+                    .model_id
+                    .as_str()
+                    .cmp(slate[b.idx].model_id.as_str())
+            })
+    });
+    for (i, r) in out.iter_mut().enumerate() {
+        r.rank = (i as u32) + 1;
+    }
+    out
+}
+
+fn confidence_v2(top: f64, runner: Option<f64>) -> f64 {
+    match runner {
+        None => 1.0,
+        Some(r) => {
+            let gap = top - r;
+            let denom = top.max(0.01);
+            (gap / denom).clamp(0.0, 1.0)
+        }
+    }
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn render_reason(
+    chosen: &RoutingStats,
+    use_case: &str,
+    intent: &str,
+    cost_mode: &str,
+    candidate_count: usize,
+) -> String {
+    let avg_r = chosen.avg_reward.unwrap_or(0.0);
+    let samples = chosen.sample_count.unwrap_or(chosen.count);
+    let mode_logic = match cost_mode {
+        COST_MODE_CHEAPEST => "cost dominates the rank (0.70 weight)",
+        COST_MODE_PREMIUM => "quality tier dominates (cost ignored)",
+        _ => "balanced 0.55 reward / 0.25 cost / 0.20 latency",
+    };
+    format!(
+        "Picked {} for use_case={}, intent={}: avg_reward={:.3} over {} samples; \
+         {} candidate(s) considered; {}.",
+        chosen.model_id, use_case, intent, avg_r, samples, candidate_count, mode_logic
+    )
+}
+
+fn render_tradeoffs(
+    ranked: &[RankedV2],
+    slate: &[RoutingStats],
+    cost_mode: &str,
+    runner_idx: Option<usize>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let top = &slate[ranked[0].idx];
+    if let Some(ar) = top.avg_reward {
+        out.push(format!(
+            "+ avg_reward {:.2} on {} samples",
+            ar,
+            top.sample_count.unwrap_or(top.count)
+        ));
+    }
+    if let Some(c) = top.avg_cost {
+        out.push(format!("+ expected cost ~{:.0}", c));
+    }
+    if let Some(l) = top.avg_latency_ms {
+        out.push(format!("+ expected latency ~{:.0}ms", l));
+    }
+    if let Some(idx) = runner_idx {
+        let runner = &slate[idx];
+        if let (Some(top_c), Some(rc)) = (top.avg_cost, runner.avg_cost) {
+            if top_c > rc {
+                out.push(format!(
+                    "- pricier than runner-up {} (cost {:.0} vs {:.0})",
+                    runner.model_id, top_c, rc
+                ));
+            }
+        }
+        if let (Some(top_l), Some(rl)) = (top.avg_latency_ms, runner.avg_latency_ms) {
+            if top_l > rl {
+                out.push(format!(
+                    "- slower than runner-up {} ({:.0}ms vs {:.0}ms)",
+                    runner.model_id, top_l, rl
+                ));
+            }
+        }
+    }
+    match cost_mode {
+        COST_MODE_CHEAPEST => out.push("- mode=cheapest; reward downweighted to 0.30".to_string()),
+        COST_MODE_PREMIUM => {
+            out.push("+ mode=premium; cost ignored, quality tier favoured".to_string())
+        }
+        _ => out.push("+ mode=balanced; reward / cost / latency all considered".to_string()),
+    }
+    out
+}
+
+/// Derive a ULID-shaped 26-char Crockford-base32 string from a SHA256 of the
+/// inputs that uniquely identify the v2 decision (prompt | cost_mode | stats
+/// path). Deterministic so the JSON output is byte-stable.
+fn derive_recommendation_id(prompt: &str, cost_mode: &str, stats_ref: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    // Simple stdlib hash chain — we don't depend on `sha2` here. The
+    // resulting 16-byte digest is filtered through Crockford's alphabet to
+    // produce a ULID-shaped 26-char string. Adequate for our determinism
+    // contract (the bytes are not load-bearing — only their stability is).
+    let mut bytes: Vec<u8> = Vec::with_capacity(32);
+    for s in [prompt, cost_mode, stats_ref] {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        bytes.extend_from_slice(&h.finish().to_be_bytes());
+    }
+    // Pad to at least 17 bytes (the ULID encoding needs ~130 bits).
+    while bytes.len() < 17 {
+        bytes.push(0);
+    }
+    let alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut out = String::with_capacity(26);
+    let mut bits: u64 = 0;
+    let mut bit_count = 0;
+    for b in bytes {
+        bits = (bits << 8) | (b as u64);
+        bit_count += 8;
+        while bit_count >= 5 && out.len() < 26 {
+            bit_count -= 5;
+            let idx = ((bits >> bit_count) & 0x1F) as usize;
+            out.push(alphabet.as_bytes()[idx] as char);
+        }
+        if out.len() >= 26 {
+            break;
+        }
+    }
+    while out.len() < 26 {
+        out.push('0');
+    }
+    out
+}
+
+/// Derive a fixed timestamp deterministically from `recommendation_id`. The
+/// purpose is only byte-stability of output; the timestamp is *not* a real
+/// wall-clock reading. Matches the v2 scorer's pattern.
+fn derive_created_at(rec_id: &str) -> String {
+    let mut sum: u64 = 0;
+    for (i, c) in rec_id.chars().enumerate() {
+        sum = sum.wrapping_add((c as u64).wrapping_mul((i as u64) + 1));
+    }
+    let epoch = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00.000Z")
+        .expect("static epoch parses")
+        .with_timezone(&chrono::Utc);
+    let offset_seconds = (sum % (60 * 60 * 24 * 365 * 5)) as i64;
+    let ts = epoch + chrono::Duration::seconds(offset_seconds);
+    ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -744,5 +1394,180 @@ mod tests {
     #[test]
     fn _const_used() {
         let _ = EPS;
+    }
+
+    // ── v2 ranker tests ─────────────────────────────────────────────────
+
+    fn rs(
+        model_id: &str,
+        use_case: &str,
+        intent: &str,
+        avg_reward: Option<f64>,
+        avg_cost: Option<f64>,
+        avg_latency_ms: Option<f64>,
+        quality_tier: &str,
+        sample_count: u32,
+    ) -> RoutingStats {
+        let mut s = RoutingStats::default();
+        s.model_id = crate::glacier::schemas::ModelId::new(model_id);
+        s.name = model_id.to_string();
+        s.use_case = use_case.to_string();
+        s.intent = Some(intent.to_string());
+        s.avg_reward = avg_reward;
+        s.count = if avg_reward.is_some() {
+            sample_count.max(1)
+        } else {
+            0
+        };
+        s.variance = if s.count >= 2 { Some(0.01) } else { None };
+        // The default has windows + drift populated for the v1-style row;
+        // clear them for v2 rows so the validator doesn't complain when
+        // count is changed.
+        if s.count == 0 {
+            s.recent_window_mean = None;
+            s.baseline_window_mean = None;
+            s.drift_score = None;
+        }
+        s.avg_cost = avg_cost;
+        s.avg_latency_ms = avg_latency_ms;
+        s.quality_tier = Some(quality_tier.to_string());
+        s.cost_tier = Some("medium".to_string());
+        s.sample_count = Some(sample_count);
+        s.visual_quality_avg = Some(0.7);
+        s.success_rate = Some(1.0);
+        s.last_updated = Some(crate::glacier::schemas::iso_now());
+        s
+    }
+
+    fn v2_slate() -> Vec<RoutingStats> {
+        // Calibrated so each cost_mode picks a different winner:
+        //   cheapest  → cheap_m  (lowest cost dominates 0.70 weight)
+        //   balanced  → mid_m    (best reward × good cost+latency profile)
+        //   premium   → premium_m (premium quality_tier dominates)
+        vec![
+            rs(
+                "premium_m",
+                "cinematic_scene",
+                "ambient",
+                Some(0.75),
+                Some(180.0),
+                Some(140_000.0),
+                "premium",
+                12,
+            ),
+            rs(
+                "mid_m",
+                "cinematic_scene",
+                "ambient",
+                Some(0.85),
+                Some(70.0),
+                Some(60_000.0),
+                "high",
+                12,
+            ),
+            rs(
+                "cheap_m",
+                "cinematic_scene",
+                "ambient",
+                Some(0.30),
+                Some(18.0),
+                Some(20_000.0),
+                "low",
+                12,
+            ),
+        ]
+    }
+
+    #[test]
+    fn v2_cost_mode_cheapest_prioritizes_low_cost() {
+        let slate = v2_slate();
+        let ranked = score_and_rank(&slate, COST_MODE_CHEAPEST);
+        assert_eq!(slate[ranked[0].idx].model_id.as_str(), "cheap_m");
+    }
+
+    #[test]
+    fn v2_cost_mode_balanced_picks_middle() {
+        let slate = v2_slate();
+        let ranked = score_and_rank(&slate, COST_MODE_BALANCED);
+        // Balanced: middle row should outscore both extremes given 0.7 reward
+        // and middling cost+latency.
+        assert_eq!(slate[ranked[0].idx].model_id.as_str(), "mid_m");
+    }
+
+    #[test]
+    fn v2_cost_mode_premium_ignores_cost_picks_quality_tier() {
+        let slate = v2_slate();
+        let ranked = score_and_rank(&slate, COST_MODE_PREMIUM);
+        assert_eq!(slate[ranked[0].idx].model_id.as_str(), "premium_m");
+    }
+
+    #[test]
+    fn v2_single_candidate_confidence_one() {
+        let slate = vec![rs(
+            "only_m",
+            "cinematic_scene",
+            "ambient",
+            Some(0.7),
+            Some(50.0),
+            Some(40_000.0),
+            "high",
+            5,
+        )];
+        let ranked = score_and_rank(&slate, COST_MODE_BALANCED);
+        let conf = confidence_v2(ranked[0].score, None);
+        assert!((conf - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn v2_deterministic_byte_identical_across_runs() {
+        let slate = v2_slate();
+        let a = score_and_rank(&slate, COST_MODE_BALANCED);
+        let b = score_and_rank(&slate, COST_MODE_BALANCED);
+        let ja: Vec<(usize, u32, String)> = a
+            .iter()
+            .map(|r| (r.idx, r.rank, format!("{:.10}", r.score)))
+            .collect();
+        let jb: Vec<(usize, u32, String)> = b
+            .iter()
+            .map(|r| (r.idx, r.rank, format!("{:.10}", r.score)))
+            .collect();
+        assert_eq!(ja, jb);
+    }
+
+    #[test]
+    fn v2_fallback_chain_use_case_intent_then_all() {
+        let slate = v2_slate();
+        // exact match
+        let (cands, note) = select_candidates(&slate, "cinematic_scene", "ambient");
+        assert_eq!(cands.len(), 3);
+        assert!(note.is_none());
+
+        // intent mismatch → use_case-only fallback
+        let (cands, note) = select_candidates(&slate, "cinematic_scene", "narrative");
+        assert_eq!(cands.len(), 3);
+        assert_eq!(note.as_deref(), Some("no_history_for_intent"));
+
+        // use_case mismatch → all-rows fallback
+        let (cands, note) = select_candidates(&slate, "unrelated_uc", "anything");
+        assert_eq!(cands.len(), 3);
+        assert_eq!(note.as_deref(), Some("no_history_for_use_case"));
+    }
+
+    #[test]
+    fn v2_dedup_collapses_duplicate_model_ids() {
+        // Two rows for the same model_id but different intents — should
+        // collapse to one weighted row.
+        let mut slate = v2_slate();
+        let mut extra = slate[0].clone();
+        extra.intent = Some("explain".to_string());
+        extra.avg_reward = Some(0.20);
+        extra.sample_count = Some(4);
+        slate.push(extra);
+        let (cands, _) = select_candidates(&slate, "cinematic_scene", "ambient");
+        // dedup_by_model: every model appears at most once.
+        let mut ids: Vec<&str> = cands.iter().map(|c| c.model_id.as_str()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), cands.len());
     }
 }

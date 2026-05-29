@@ -27,10 +27,16 @@
 //!    function of the inputs.
 
 use crate::cmd::Ctx;
-use anyhow::{Context, Result};
+use crate::glacier::schemas::routing::RoutingStats;
+use crate::glacier::schemas::Validate;
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::params;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use ulid::Ulid;
 
 /// Width of the recent observation window (1 hour). Mirrors
 /// `apps/router-rust/src/drift.rs::RECENT_WINDOW_SECS`.
@@ -373,6 +379,229 @@ where
 #[allow(dead_code)]
 fn _force_use(_a: &Aggregate) {}
 
+// ---------------------------------------------------------------------------
+// v2 mode — JSONL-in / JSONL-out aggregator dispatch.
+//
+// The v1 path above is untouched: it runs against SQLite + model_priors and
+// remains the target of `make glacier-smoke`. The v2 path is JSONL-only —
+// Rust orchestrates, validates the output, and prints a summary.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct V2Inputs {
+    pub runs: Option<PathBuf>,
+    pub rewards: Option<PathBuf>,
+    pub prompts: Option<PathBuf>,
+    pub models: Option<PathBuf>,
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    V1,
+    V2,
+}
+
+/// All-or-nothing detection on the four input flags. `--out` alone is not
+/// enough to trigger v2 (it'd be ambiguous against the v1 path which writes
+/// to SQLite only).
+pub fn detect_mode(inputs: &V2Inputs) -> Result<Mode> {
+    let flags = [
+        ("--runs", inputs.runs.is_some()),
+        ("--rewards", inputs.rewards.is_some()),
+        ("--prompts", inputs.prompts.is_some()),
+        ("--models", inputs.models.is_some()),
+    ];
+    let set: Vec<&str> = flags.iter().filter(|(_, v)| *v).map(|(n, _)| *n).collect();
+    let missing: Vec<&str> = flags.iter().filter(|(_, v)| !*v).map(|(n, _)| *n).collect();
+    match set.len() {
+        0 => {
+            if inputs.out.is_some() {
+                bail!(
+                    "v2 update-routing-stats requires all four of --runs, --rewards, \
+                     --prompts, --models when --out is set"
+                );
+            }
+            Ok(Mode::V1)
+        }
+        4 => Ok(Mode::V2),
+        _ => bail!(
+            "v2 update-routing-stats needs all four input flags or none; \
+             provided: [{}]; missing: [{}]",
+            set.join(", "),
+            missing.join(", "),
+        ),
+    }
+}
+
+pub fn run_dispatch(
+    ctx: &Ctx,
+    simulated_now: Option<DateTime<Utc>>,
+    inputs: V2Inputs,
+) -> Result<()> {
+    match detect_mode(&inputs)? {
+        Mode::V1 => run(ctx, simulated_now),
+        Mode::V2 => run_v2(ctx, inputs),
+    }
+}
+
+fn resolve_python(ctx: &Ctx) -> PathBuf {
+    let venv = ctx.root.join("rlhf/.venv/bin/python");
+    if venv.exists() {
+        venv
+    } else {
+        PathBuf::from("python3")
+    }
+}
+
+fn ensure_non_empty_file(label: &str, path: &Path) -> Result<()> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("{}: missing input file {}", label, path.display()))?;
+    if meta.len() == 0 {
+        bail!("{}: input file {} is empty", label, path.display());
+    }
+    Ok(())
+}
+
+fn run_v2(ctx: &Ctx, inputs: V2Inputs) -> Result<()> {
+    let runs_path = inputs.runs.as_ref().expect("guarded by detect_mode");
+    let rewards_path = inputs.rewards.as_ref().expect("guarded");
+    let prompts_path = inputs.prompts.as_ref().expect("guarded");
+    let models_path = inputs.models.as_ref().expect("guarded");
+
+    ensure_non_empty_file("--runs", runs_path)?;
+    ensure_non_empty_file("--rewards", rewards_path)?;
+    ensure_non_empty_file("--prompts", prompts_path)?;
+    ensure_non_empty_file("--models", models_path)?;
+
+    let batch_id = Ulid::new().to_string();
+    let out_path = match &inputs.out {
+        Some(p) => p.clone(),
+        None => ctx
+            .root
+            .join("artifacts/glacier/routing")
+            .join(format!("stats-{batch_id}.jsonl")),
+    };
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+
+    let py = resolve_python(ctx);
+    println!(
+        "glacier update-routing-stats (v2): batch={} python={} out={}",
+        batch_id,
+        py.display(),
+        out_path.display()
+    );
+
+    let script = ctx.root.join("workers/python/aggregate_routing_stats.py");
+    if !script.exists() {
+        bail!("worker not found: {}", script.display());
+    }
+    let status = Command::new(&py)
+        .arg(&script)
+        .arg("--runs")
+        .arg(runs_path)
+        .arg("--rewards")
+        .arg(rewards_path)
+        .arg("--prompts")
+        .arg(prompts_path)
+        .arg("--models")
+        .arg(models_path)
+        .arg("--out")
+        .arg(&out_path)
+        .current_dir(&ctx.root)
+        .env("PYTHONPATH", ctx.root.to_string_lossy().to_string())
+        .status()
+        .with_context(|| format!("spawning {} {}", py.display(), script.display()))?;
+    if !status.success() {
+        bail!(
+            "v2 aggregator exited with code {} (out: {})",
+            status.code().unwrap_or(-1),
+            out_path.display()
+        );
+    }
+
+    // Parse + validate the output, render summary.
+    let file = std::fs::File::open(&out_path)
+        .with_context(|| format!("opening {}", out_path.display()))?;
+    let mut rows: Vec<RoutingStats> = Vec::new();
+    for (idx, line_res) in BufReader::new(file).lines().enumerate() {
+        let line =
+            line_res.with_context(|| format!("reading {} line {}", out_path.display(), idx + 1))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row: RoutingStats = serde_json::from_str(trimmed).map_err(|e| {
+            anyhow!(
+                "{} line {}: invalid RoutingStats JSON: {}",
+                out_path.display(),
+                idx + 1,
+                e
+            )
+        })?;
+        if let Err(errs) = row.validate() {
+            bail!(
+                "{} line {} failed schema validation: {}",
+                out_path.display(),
+                idx + 1,
+                errs.join("; ")
+            );
+        }
+        rows.push(row);
+    }
+
+    print!("{}", render_v2_summary(&rows, &out_path));
+    Ok(())
+}
+
+/// Render the Rust-side summary block. Pure function so tests can golden it.
+pub fn render_v2_summary(rows: &[RoutingStats], out_path: &Path) -> String {
+    let mut models: BTreeMap<String, ()> = BTreeMap::new();
+    let mut use_cases: BTreeMap<String, ()> = BTreeMap::new();
+    // (model_id, use_case) -> (sum_avg_reward, count_of_rows_with_avg_reward).
+    let mut by_bucket: BTreeMap<(String, String), (f64, usize)> = BTreeMap::new();
+    for r in rows {
+        models.insert(r.model_id.as_str().to_string(), ());
+        use_cases.insert(r.use_case.clone(), ());
+        if let Some(ar) = r.avg_reward {
+            let key = (r.model_id.as_str().to_string(), r.use_case.clone());
+            let e = by_bucket.entry(key).or_insert((0.0, 0));
+            e.0 += ar;
+            e.1 += 1;
+        }
+    }
+    let mut leaderboard: Vec<((String, String), f64)> = by_bucket
+        .iter()
+        .map(|(k, (s, c))| (k.clone(), if *c > 0 { s / *c as f64 } else { 0.0 }))
+        .collect();
+    leaderboard.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut out = String::new();
+    out.push_str("glacier update-routing-stats (v2)\n");
+    out.push_str(&format!(
+        "  rows:      {} written -> {}\n",
+        rows.len(),
+        out_path.display()
+    ));
+    out.push_str(&format!(
+        "  coverage:  {} distinct models x {} distinct use_cases\n",
+        models.len(),
+        use_cases.len()
+    ));
+    out.push_str("  top 5 (model, use_case) by avg_reward:\n");
+    for (i, ((m, uc), avg)) in leaderboard.iter().take(5).enumerate() {
+        out.push_str(&format!("    {}. {:<24} {:<24} {:.4}\n", i + 1, m, uc, avg));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,6 +768,42 @@ mod tests {
         assert_eq!(a.count, 1);
         approx_eq(a.avg_reward, 0.42);
         approx_eq(a.variance, 0.0);
+    }
+
+    // ── v2 mode detection ─────────────────────────────────────────────────
+
+    fn v2_inputs_all() -> V2Inputs {
+        V2Inputs {
+            runs: Some(PathBuf::from("runs.jsonl")),
+            rewards: Some(PathBuf::from("rewards.jsonl")),
+            prompts: Some(PathBuf::from("prompts.jsonl")),
+            models: Some(PathBuf::from("models.jsonl")),
+            out: None,
+        }
+    }
+
+    #[test]
+    fn v2_mode_detection_all_four_flags() {
+        let m = detect_mode(&v2_inputs_all()).expect("v2 mode");
+        assert_eq!(m, Mode::V2);
+    }
+
+    #[test]
+    fn v2_mode_detection_none_is_v1() {
+        let m = detect_mode(&V2Inputs::default()).expect("v1 mode");
+        assert_eq!(m, Mode::V1);
+    }
+
+    #[test]
+    fn v2_mode_detection_mixed_errors() {
+        let mut i = v2_inputs_all();
+        i.models = None;
+        let err = detect_mode(&i).expect_err("mixed must error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("--models"),
+            "error must name --models, got {msg}"
+        );
     }
 
     #[test]

@@ -153,7 +153,7 @@ docker-run-task:
 # End-to-end loop: init → import-prompts → generate-mock-runs → ingest-feedback
 # → score-rewards → update-routing-stats → recommend × 5 → report.
 # No Postgres, no Redis, no paid APIs. See docs/GLACIER_CLI.md.
-.PHONY: glacier-smoke glacier-smoke-clean test-python-rewards
+.PHONY: glacier-smoke glacier-smoke-clean test-python-rewards test-python-routing-stats
 
 glacier-smoke:
 	@./scripts/glacier_smoke.sh
@@ -167,4 +167,12 @@ test-python-rewards:
 		rlhf/.venv/bin/python -m unittest discover -s workers/python -p 'test_*.py' -v; \
 	else \
 		python3 -m unittest discover -s workers/python -p 'test_*.py' -v; \
+	fi
+
+# Just the v2 routing-stats aggregator tests.
+test-python-routing-stats:
+	@if [ -x rlhf/.venv/bin/python ]; then \
+		rlhf/.venv/bin/python -m unittest workers.python.test_aggregate_routing_stats -v; \
+	else \
+		python3 -m unittest workers.python.test_aggregate_routing_stats -v; \
 	fi

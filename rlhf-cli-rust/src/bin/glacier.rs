@@ -102,17 +102,47 @@ enum Cmd {
         force: bool,
     },
     /// Roll mock_runs into per-(model, use_case) priors with drift windows.
+    ///
+    /// Default mode (no input flags) runs the v1 SQLite path. Passing all
+    /// four input JSONL paths flips to the v2 deterministic aggregator —
+    /// see `workers/python/aggregate_routing_stats.py`.
     UpdateRoutingStats {
         #[arg(long)]
         simulated_now: Option<String>,
+        #[arg(long)]
+        runs: Option<PathBuf>,
+        #[arg(long)]
+        rewards: Option<PathBuf>,
+        #[arg(long)]
+        prompts: Option<PathBuf>,
+        #[arg(long)]
+        models: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
-    /// Pick the best model for a prompt via UCB + drift adjustment.
+    /// Pick the best model for a prompt via UCB + drift adjustment (v1) or
+    /// cost-mode aware ranking (v2, when `--stats` is set).
     Recommend {
-        prompt: String,
+        /// Positional prompt — kept for back-compat. Optional when `--prompt`
+        /// is used instead.
+        prompt: Option<String>,
         #[arg(long)]
         use_case: Option<String>,
         #[arg(long)]
         simulated_now: Option<String>,
+        /// v2: cost-aware ranking mode.
+        #[arg(long, value_parser = ["cheapest", "balanced", "premium"], default_value = "balanced")]
+        cost_mode: String,
+        /// v2: when present, triggers the v2 deterministic ranker over the
+        /// `RoutingStats` JSONL at this path.
+        #[arg(long)]
+        stats: Option<PathBuf>,
+        /// Visible alias for the positional prompt.
+        #[arg(long = "prompt")]
+        prompt_flag: Option<String>,
+        /// v2: JSONL output path; defaults to stdout (one JSON line).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Reports: leaderboard markdown / standalone HTML.
     Report {
@@ -221,20 +251,13 @@ fn main() -> Result<()> {
                 .as_path(),
             force,
         ),
-        Cmd::UpdateRoutingStats { simulated_now } => {
-            let sim = simulated_now
-                .as_deref()
-                .map(|s| {
-                    chrono::DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&chrono::Utc))
-                })
-                .transpose()
-                .map_err(|e| anyhow::anyhow!("invalid --simulated-now: {}", e))?;
-            glacier::update_routing_stats::run(&ctx, sim)
-        }
-        Cmd::Recommend {
-            prompt,
-            use_case,
+        Cmd::UpdateRoutingStats {
             simulated_now,
+            runs,
+            rewards,
+            prompts,
+            models,
+            out,
         } => {
             let sim = simulated_now
                 .as_deref()
@@ -243,7 +266,72 @@ fn main() -> Result<()> {
                 })
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("invalid --simulated-now: {}", e))?;
-            glacier::recommend::run(&ctx, &prompt, use_case.as_deref(), sim)
+            glacier::update_routing_stats::run_dispatch(
+                &ctx,
+                sim,
+                glacier::update_routing_stats::V2Inputs {
+                    runs,
+                    rewards,
+                    prompts,
+                    models,
+                    out,
+                },
+            )
+        }
+        Cmd::Recommend {
+            prompt,
+            use_case,
+            simulated_now,
+            cost_mode,
+            stats,
+            prompt_flag,
+            out,
+        } => {
+            // Resolve prompt: --prompt wins over positional if both supplied.
+            let resolved_prompt = match (&prompt_flag, &prompt) {
+                (Some(p), Some(_)) => {
+                    tracing::warn!("both positional prompt and --prompt supplied; using --prompt");
+                    p.clone()
+                }
+                (Some(p), None) => p.clone(),
+                (None, Some(p)) => p.clone(),
+                (None, None) => bail!("must supply a prompt (positional or --prompt)"),
+            };
+            if let Some(stats_path) = stats {
+                if simulated_now.is_some() {
+                    tracing::warn!("--simulated-now is ignored in v2 mode");
+                }
+                glacier::recommend::run_v2(
+                    &ctx,
+                    glacier::recommend::V2Inputs {
+                        prompt: resolved_prompt,
+                        cost_mode,
+                        stats: stats_path,
+                        out,
+                        use_case_override: use_case,
+                    },
+                )
+            } else {
+                // v1 path — silently ignore --cost-mode (warn if explicitly different).
+                if cost_mode != "balanced" {
+                    tracing::warn!(
+                        "--cost-mode={} ignored in v1 mode (no --stats provided)",
+                        cost_mode
+                    );
+                }
+                if out.is_some() {
+                    tracing::warn!("--out ignored in v1 mode (no --stats provided)");
+                }
+                let sim = simulated_now
+                    .as_deref()
+                    .map(|s| {
+                        chrono::DateTime::parse_from_rfc3339(s)
+                            .map(|d| d.with_timezone(&chrono::Utc))
+                    })
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("invalid --simulated-now: {}", e))?;
+                glacier::recommend::run(&ctx, &resolved_prompt, use_case.as_deref(), sim)
+            }
         }
         Cmd::ListModels { with_stats } => glacier::list_models::run(&ctx, with_stats),
         Cmd::ListPrompts { use_case, limit } => {
